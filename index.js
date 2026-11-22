@@ -1,7 +1,7 @@
 import { promises as fsp } from 'node:fs'
 import { join, resolve, basename, dirname, relative, isAbsolute, parse } from 'node:path'
 import { homedir, hostname, platform, tmpdir } from 'node:os'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { zstdDecompressSync, zstdCompressSync } from 'node:zlib'
@@ -402,23 +402,32 @@ export function apply(ctx, config = {}) {
     let message
     if (template) {
       message = JSON.parse(JSON.stringify(template.data.message))
-      message.id = randomUUID()
+      // Keep a deterministic identity (same template => same id on every machine)
+      // but not the template's own id, so the copied head is not mistaken for a
+      // duplicate of the message it was cloned from.
+      const digest = createHash('sha256').update(`dsh-migrate-head:${stableStringify(message)}`).digest('hex').slice(0, 24)
+      message.id = `head-${digest}`
     } else {
+      const text = '（系统提示词未随迁移包保留）'
+      // Deterministic id/time: the same missing head must produce byte-identical
+      // comparison output on both machines, otherwise every re-import forks.
+      const digest = createHash('sha256').update(`dsh-migrate-placeholder:${text}`).digest('hex').slice(0, 24)
       message = {
         role: 'system',
-        source: { kind: 'system-prompt' },
-        content: [{ type: 'text', text: '（系统提示词未随迁移包保留）' }],
-        id: randomUUID(),
+        source: { kind: 'system-prompt-placeholder' },
+        content: [{ type: 'text', text }],
+        id: `placeholder-${digest}`,
       }
     }
     let stepIndex = events.findIndex((event) => event && String(event.type) === 'step/start')
     if (stepIndex < 0 || (firstSurfaceIndex >= 0 && stepIndex > firstSurfaceIndex)) stepIndex = -1
     const insertAt = stepIndex >= 0 ? stepIndex + 1 : 0
     const context = (events[stepIndex >= 0 ? stepIndex : 0] || {}).data || {}
+    const neighbor = events[insertAt] ?? events[insertAt - 1] ?? events[0]
     const inserted = {
       type: 'system/message',
       seq: insertAt,
-      time: Date.now(),
+      time: Number.isFinite(Number(neighbor?.time)) ? Number(neighbor.time) : 0,
       surfaceOp: 'append',
       data: { turn: context.turn, step: context.step, message },
     }
@@ -2391,6 +2400,33 @@ async function loadSessionDocument(view, meta) {
   }
 
   /**
+   * Events ignored when deciding whether two logs carry the same content.
+   * Inbox splices and per-machine log markers are bookkeeping: a machine that
+   * merely opened or resumed a Session must not look "diverged" from the bundle
+   * and trigger a fork on the next import (issue #7).
+   *
+   * Deliberately separate from isBookkeepingEvent: appendPlan() still counts
+   * inbox splices when deciding where to start appending, because skipping one
+   * would replay the enqueue twice.
+   */
+  function isCompareIgnored(event) {
+    if (isBookkeepingEvent(event)) return true
+    if (event && String(event.type) === 'agent/inbox/spliced') return true
+    // A placeholder head exists only because this log had no system prompt to
+    // copy. It is per-machine and must not make the same conversation "diverged"
+    // (and does not, by itself, justify shipping a fork) — issue #7.
+    if (
+      event
+      && String(event.type) === 'system/message'
+      && event.data
+      && event.data.message
+      && event.data.message.source
+      && event.data.message.source.kind === 'system-prompt-placeholder'
+    ) return true
+    return false
+  }
+
+  /**
    * Where each bundled project goes on this machine: an explicit per-project
    * mapping wins, then `<rootDir>/<title>`, then the original path. Shared by the
    * import and the pre-import check so both agree on the mapping.
@@ -2491,15 +2527,31 @@ async function loadSessionDocument(view, meta) {
     // Compare content, not bookkeeping identity: a flattened fork is renumbered,
     // so its `seq` differs from the bundle's while the conversation is identical.
     if (!event || typeof event !== 'object') return stableStringify(event)
-    return stableStringify(
-      normalizeForCompare({ type: event.type ?? null, time: event.time ?? null, data: event.data ?? null }),
-    )
+    // `time` is when the log line was written, not content. Two machines that
+    // import the same conversation write different timestamps for the same
+    // events; comparing it used to turn every re-import into a "diverged" fork.
+    // `system/message` ids are generated per write for placeholder heads, so
+    // they are identity, not content, as well (issue #7).
+    const normalized = normalizeForCompare({ type: event.type ?? null, data: event.data ?? null })
+    if (
+      normalized
+      && typeof normalized === 'object'
+      && normalized.type === 'system/message'
+      && normalized.data
+      && typeof normalized.data === 'object'
+      && normalized.data.message
+      && typeof normalized.data.message === 'object'
+    ) {
+      const { id: _id, ...message } = normalized.data.message
+      normalized.data = { ...normalized.data, message }
+    }
+    return stableStringify(normalized)
   }
 
   /** First index where two content streams disagree, for diagnostics. */
   function firstDifference(localEvents, packEvents) {
-    const a = localEvents.filter((event) => !isBookkeepingEvent(event))
-    const b = packEvents.filter((event) => !isBookkeepingEvent(event))
+    const a = localEvents.filter((event) => !isCompareIgnored(event))
+    const b = packEvents.filter((event) => !isCompareIgnored(event))
     const min = Math.min(a.length, b.length)
     for (let index = 0; index < min; index += 1) {
       if (canonicalEvent(a[index]) !== canonicalEvent(b[index])) {
@@ -2560,13 +2612,13 @@ async function loadSessionDocument(view, meta) {
     // Delivery markers and seed boundaries are per-machine bookkeeping, so
     // they are dropped before comparing: otherwise a Session that merely got
     // opened on this machine looks "diverged" from the bundle.
-    const a = (Array.isArray(local) ? local : []).filter((event) => !isBookkeepingEvent(event))
+    const a = (Array.isArray(local) ? local : []).filter((event) => !isCompareIgnored(event))
     // The bundle still carries the old machine's paths. Applying the same mapping
     // the import would apply makes a moved project compare by content instead of
     // by drive letter, and it handles paths containing spaces (which the path
     // token normalization below cannot match).
     const mapped = mapEventPaths(pack, pairs)
-    const b = (Array.isArray(mapped) ? mapped : []).filter((event) => !isBookkeepingEvent(event))
+    const b = (Array.isArray(mapped) ? mapped : []).filter((event) => !isCompareIgnored(event))
     const min = Math.min(a.length, b.length)
     let index = 0
     while (index < min) {
@@ -3165,7 +3217,7 @@ async function loadSessionDocument(view, meta) {
             const packEvents = Array.isArray(packDocument.events) ? packDocument.events : []
             let prefix = 0
             const min = Math.min(localEvents.length, packEvents.length)
-            while (prefix < min && JSON.stringify(localEvents[prefix]) === JSON.stringify(packEvents[prefix])) {
+            while (prefix < min && canonicalEvent(localEvents[prefix]) === canonicalEvent(packEvents[prefix])) {
               prefix += 1
             }
             if (prefix === 0) throw new Error('两边没有共同前缀，无法分叉')
@@ -3195,7 +3247,25 @@ async function loadSessionDocument(view, meta) {
               if (clone.data !== undefined) clone.data = shiftSeqRefs(clone.data, prefix, delta)
               return clone
             })
-            if (titleEvent) titleEvent.seq = prefix + 1
+            if (titleEvent) {
+              titleEvent.seq = prefix + 1
+              // The title is placed before the bundled branch, so only references
+              // into the inherited prefix (whose seqs did not move) can legally
+              // point at "an earlier event". References into the tail would land
+              // after the title and make the whole fork unreadable (issue #7).
+              if (titleEvent.data && typeof titleEvent.data === 'object') {
+                const data = { ...titleEvent.data }
+                if (Array.isArray(data.messageSeqs)) {
+                  const kept = data.messageSeqs
+                    .map((value) => Number(value))
+                    .filter((value) => Number.isFinite(value) && value >= 0 && value < prefix)
+                  if (kept.length > 0) data.messageSeqs = kept
+                  else delete data.messageSeqs
+                }
+                if (typeof data.messageSeq === 'number' && data.messageSeq >= prefix) delete data.messageSeq
+                titleEvent.data = data
+              }
+            }
             if (options.rewritePaths !== false && pairs.length > 0) {
               const stats = { count: 0 }
               for (const event of tail) {
@@ -4177,24 +4247,28 @@ async function loadSessionDocument(view, meta) {
     }
 
     // 5) 工作区归属：从旧路径的工作区摘掉，挂到新路径的工作区（若存在）
+    // 运行中的宿主还按旧 cwd 索引工作区，现在调 detach/attach 只会被拒绝；
+    // 以前用 .catch(() => {}) 吞掉失败，detach 失败而 attach 成功就会把同一个
+    // sessionId 留在两个工作区里（issue #6）。这里只记录意图，等重启后索引重建，
+    // 由 reconcileMovedSessions() 统一 attach / detach，再决定是否删除旧工作区。
     let fromWorkspace = null
     let toWorkspace = null
-    if (!skipWorkspace) try {
+    try {
       const oldWorkspace = await ctx.workspaceRegistry.resolveByPath(oldCwd)
       const newWorkspace = await ctx.workspaceRegistry.resolveByPath(newCwd)
-      if (oldWorkspace) {
-        fromWorkspace = String(oldWorkspace.id)
-        await oldWorkspace.detachSession(sessionId).catch(() => {})
-      }
-      if (newWorkspace) {
-        toWorkspace = String(newWorkspace.id)
-        await newWorkspace.attachSession(sessionId).catch(() => {})
-      }
+      if (oldWorkspace) fromWorkspace = String(oldWorkspace.id)
+      if (newWorkspace) toWorkspace = String(newWorkspace.id)
     } catch {
-      /* 工作区归属是加分项，失败不报错 */
+      /* 解析失败只影响报告；真正的登记在重启后按 journal 处理 */
     }
 
-    await recordMovedSessions(newCwd, [sessionId])
+    await recordMovedSessions(newCwd, [sessionId], {
+      title: fromWorkspace
+        ? ctx.workspaceRegistry.list().find((workspace) => String(workspace.id) === fromWorkspace)?.title
+        : undefined,
+      oldWorkspaceId: fromWorkspace && fromWorkspace !== toWorkspace ? fromWorkspace : null,
+      deleteOldWorkspace: false,
+    })
     return {
       ok: true,
       sessionId,
@@ -4208,6 +4282,7 @@ async function loadSessionDocument(view, meta) {
       moved,
       fromWorkspace,
       toWorkspace,
+      workspacePending: true,
       requiresRestart: true,
     }
   }
@@ -4217,19 +4292,39 @@ async function loadSessionDocument(view, meta) {
   }
 
   /** 记录被搬动的会话，供重启后重新挂到工作区（运行中宿主的工作区索引不会立刻更新）。 */
-  async function recordMovedSessions(newCwd, sessionIds) {
+  async function recordMovedSessions(newCwd, sessionIds, extra = {}) {
     if (!Array.isArray(sessionIds) || sessionIds.length === 0) return
     try {
       const file = pathMoveJournalFile()
       let entries = []
       try {
         entries = JSON.parse(await fsp.readFile(file, 'utf8'))
+        if (!Array.isArray(entries)) entries = []
       } catch {
         entries = []
       }
-      entries.push({ at: new Date().toISOString(), newCwd, sessionIds: sessionIds.map(String) })
+      const target = entries.find((entry) => normalKey(entry.newCwd ?? '') === normalKey(newCwd))
+      if (target) {
+        const ids = new Set([...(Array.isArray(target.sessionIds) ? target.sessionIds : []), ...sessionIds.map(String)])
+        target.sessionIds = [...ids]
+        target.at = new Date().toISOString()
+        if (extra.title) target.title = String(extra.title)
+        if (extra.oldWorkspaceId) target.oldWorkspaceId = String(extra.oldWorkspaceId)
+        if (extra.deleteOldWorkspace === true) target.deleteOldWorkspace = true
+      } else {
+        entries.push({
+          at: new Date().toISOString(),
+          newCwd,
+          sessionIds: [...new Set(sessionIds.map(String))],
+          ...(extra.title ? { title: String(extra.title) } : {}),
+          ...(extra.oldWorkspaceId ? { oldWorkspaceId: String(extra.oldWorkspaceId) } : {}),
+          ...(extra.deleteOldWorkspace === true ? { deleteOldWorkspace: true } : {}),
+        })
+      }
       await fsp.mkdir(dirname(file), { recursive: true })
-      await fsp.writeFile(file, JSON.stringify(entries, null, 2))
+      const temp = `${file}.tmp`
+      await fsp.writeFile(temp, JSON.stringify(entries, null, 2))
+      await fsp.rename(temp, file)
     } catch {
       /* 记账失败不影响移动本身 */
     }
@@ -4245,47 +4340,110 @@ async function loadSessionDocument(view, meta) {
     let entries = []
     try {
       entries = JSON.parse(await fsp.readFile(file, 'utf8'))
+      if (!Array.isArray(entries)) entries = []
     } catch {
       return
     }
-    if (!Array.isArray(entries) || entries.length === 0) return
+    if (entries.length === 0) return
     const snapshots = await ctx.sessionPersistence.list()
     const byId = new Map(snapshots.map((snapshot) => [String(snapshot.header.id), snapshot]))
     const remaining = []
+    const errors = []
     let attached = 0
+    let detached = 0
+    let deleted = 0
     for (const entry of entries) {
       const newCwd = String(entry.newCwd ?? '')
-      const ids = (Array.isArray(entry.sessionIds) ? entry.sessionIds : []).filter((id) => byId.has(String(id)))
+      const ids = (Array.isArray(entry.sessionIds) ? entry.sessionIds : []).map(String).filter((id) => byId.has(id))
       if (!newCwd || ids.length === 0) continue
       let workspace = null
       try {
         workspace = await ctx.workspaceRegistry.resolveByPath(newCwd)
-        if (!workspace) workspace = await ctx.workspaceRegistry.create(newCwd, basename(newCwd))
-      } catch {
-        workspace = null
+        if (!workspace) workspace = await ctx.workspaceRegistry.create(newCwd, entry.title || basename(newCwd))
+      } catch (error) {
+        errors.push(`创建/解析工作区失败：${newCwd}（${error instanceof Error ? error.message : String(error)}）`)
       }
       if (!workspace) {
-        remaining.push(entry)
+        remaining.push({ ...entry, attempts: (entry.attempts ?? 0) + 1 })
         continue
       }
+      let failed = false
       for (const id of ids) {
-        if (String(byId.get(String(id)).header.cwd ?? '') !== newCwd) continue
+        // Only sessions whose log header really points at the new cwd belong here;
+        // a failed log move must not drag the old workspace registration along.
+        if (normalKey(byId.get(id)?.header?.cwd ?? '') !== normalKey(newCwd)) continue
         try {
-          await workspace.attachSession(id)
-          attached += 1
-        } catch {
-          /* 留待下次启动再试 */
+          const target = ctx.workspaceRegistry.list().find((item) => String(item.id) === String(workspace.id))
+          if (!(target?.sessionIds ?? []).some((existing) => String(existing) === id)) {
+            await workspace.attachSession(id)
+            attached += 1
+          }
+          // Remove any stale membership in other workspaces (the duplicate that
+          // used to corrupt the registry), then make sure the global archive set
+          // does not conflict with an active workspace membership.
+          for (const other of ctx.workspaceRegistry.list()) {
+            if (String(other.id) === String(workspace.id)) continue
+            if (!(other.sessionIds ?? []).some((existing) => String(existing) === id)) continue
+            try {
+              await other.detachSession(id)
+              detached += 1
+            } catch (error) {
+              failed = true
+              errors.push(`从旧工作区摘除失败：${id}（${error instanceof Error ? error.message : String(error)}）`)
+            }
+          }
+          try {
+            await ctx.workspaceRegistry.unarchiveSession(id)
+          } catch {
+            /* 不在归档集合里就是 no-op */
+          }
+        } catch (error) {
+          failed = true
+          errors.push(`挂到新工作区失败：${id}（${error instanceof Error ? error.message : String(error)}）`)
         }
+      }
+      const target = ctx.workspaceRegistry.list().find((item) => String(item.id) === String(workspace.id))
+      const missing = ids.filter(
+        (id) =>
+          normalKey(byId.get(id)?.header?.cwd ?? '') === normalKey(newCwd)
+          && !(target?.sessionIds ?? []).some((existing) => String(existing) === id),
+      )
+      if (missing.length > 0) failed = true
+      if (entry.deleteOldWorkspace && entry.oldWorkspaceId && !failed) {
+        const old = ctx.workspaceRegistry.get(String(entry.oldWorkspaceId))
+        if (old && String(old.id) !== String(workspace.id) && (old.sessionIds ?? []).length === 0) {
+          try {
+            await ctx.workspaceRegistry.delete(String(entry.oldWorkspaceId))
+            deleted += 1
+          } catch (error) {
+            failed = true
+            errors.push(`删除旧工作区失败：${entry.oldWorkspaceId}（${error instanceof Error ? error.message : String(error)}）`)
+          }
+        }
+      }
+      if (failed) {
+        remaining.push({ ...entry, attempts: (entry.attempts ?? 0) + 1 })
       }
     }
     try {
-      if (remaining.length === 0) await fsp.rm(file, { force: true })
-      else await fsp.writeFile(file, JSON.stringify(remaining, null, 2))
+      await fsp.mkdir(dirname(file), { recursive: true })
+      if (remaining.length === 0) {
+        await fsp.rm(file, { force: true })
+      } else {
+        const temp = `${file}.tmp`
+        await fsp.writeFile(temp, JSON.stringify(remaining, null, 2))
+        await fsp.rename(temp, file)
+      }
     } catch {
-      /* ignore */
+      /* 下次启动再读旧文件 */
     }
-    if (attached > 0) ctx.logger?.info?.(`[dsh-migrate] 已把 ${attached} 个会话重新挂到新路径的工作区`)
-    return { attached }
+    if (attached > 0 || detached > 0) {
+      ctx.logger?.info?.(
+        `[dsh-migrate] 工作区归属已修复：挂上 ${attached}、摘除重复 ${detached}`
+        + (errors.length > 0 ? `；仍有 ${errors.length} 个错误` : ''),
+      )
+    }
+    return { attached, detached, deleted, errors: errors.slice(0, 5), remaining: remaining.length }
   }
 
   /**
@@ -4359,6 +4517,8 @@ async function loadSessionDocument(view, meta) {
     const bat = join(dir, 'dsh-migrate-fix-workspace.bat')
     const dirnameScript = join(dir, 'dsh-migrate-fix-session-dirnames.mjs')
     const dirnameSh = join(dir, 'dsh-migrate-fix-session-dirnames.sh')
+    const registryScript = join(dir, 'dsh-migrate-fix-workspace-registry.mjs')
+    const registrySh = join(dir, 'dsh-migrate-fix-workspace-registry.sh')
     try {
       await fsp.mkdir(dir, { recursive: true })
       const toolsDir = join(dirname(fileURLToPath(import.meta.url)), 'tools')
@@ -4389,7 +4549,15 @@ async function loadSessionDocument(view, meta) {
       if (force || !(await pathExists(dirnameSh))) {
         await fsp.writeFile(dirnameSh, `#!/bin/sh\n"${process.execPath}" "${dirnameScript}" "$@"\n`)
       }
-      return { script, bat, dirnameScript, dirnameSh }
+      // 0.10.4 及更早版本改路径后可能写坏工作区登记表：放一份离线修复脚本。
+      const registrySource = join(toolsDir, 'fix-workspace-registry.mjs')
+      if (force || !(await pathExists(registryScript))) {
+        await fsp.copyFile(registrySource, registryScript)
+      }
+      if (force || !(await pathExists(registrySh))) {
+        await fsp.writeFile(registrySh, `#!/bin/sh\n"${process.execPath}" "${registryScript}" "$@"\n`)
+      }
+      return { script, bat, dirnameScript, dirnameSh, registryScript, registrySh }
     } catch (error) {
       return { error: error instanceof Error ? error.message : String(error) }
     }
@@ -4428,21 +4596,33 @@ async function loadSessionDocument(view, meta) {
       const copied = await copyTree(fromCwd, newCwd)
       filesCopied = copied.files
     }
-    // 工作区登记：新路径建（或复用）一个工作区，把会话挂上去，再删掉旧登记
+    // 工作区登记同样延后到重启：运行中的索引还指向旧路径，现在 attach/delete
+    // 失败会被静默吞掉，可能留下重复归属或直接删掉仍有会话的旧工作区
+    // （issue #6）。只解析出旧/新工作区 id 并写入 journal，重启后统一处理。
     let workspace = null
+    let oldWorkspaceId = null
+    let title = basename(newCwd)
     try {
       const oldWorkspace = await ctx.workspaceRegistry.resolveByPath(fromCwd)
-      const title = oldWorkspace ? oldWorkspace.title : basename(newCwd)
-      const next = await ctx.workspaceRegistry.create(newCwd, title)
-      for (const one of results) await next.attachSession(one.sessionId).catch(() => {})
-      if (oldWorkspace && String(oldWorkspace.id) !== String(next.id)) {
-        await ctx.workspaceRegistry.delete(oldWorkspace.id).catch(() => {})
+      const nextWorkspace = await ctx.workspaceRegistry.resolveByPath(newCwd)
+      if (oldWorkspace) {
+        oldWorkspaceId = String(oldWorkspace.id)
+        title = oldWorkspace.title
       }
-      workspace = { id: String(next.id), title: next.title, removed: oldWorkspace ? String(oldWorkspace.id) : null }
+      workspace = {
+        id: nextWorkspace ? String(nextWorkspace.id) : null,
+        title,
+        removed: null,
+        pending: true,
+      }
     } catch {
-      /* 工作区登记失败不影响日志迁移 */
+      /* 解析失败不影响日志迁移；journal 会带上标题兜底 */
     }
-    await recordMovedSessions(newCwd, results.map((one) => one.sessionId))
+    await recordMovedSessions(newCwd, results.map((one) => one.sessionId), {
+      title,
+      oldWorkspaceId: oldWorkspaceId && workspace?.id !== oldWorkspaceId ? oldWorkspaceId : null,
+      deleteOldWorkspace: Boolean(oldWorkspaceId),
+    })
     return { ok: true, fromCwd, newCwd, sessions: results.length, rewritten, filesCopied, workspace, requiresRestart: true }
   }
   async function sessionPathHandler(req, res) {

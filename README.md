@@ -106,6 +106,8 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 
 > 如果你在 **0.10.2 或更早版本**、用 `/` 开头的路径（Linux/macOS）改过工作目录：那几版写出的目录名会多一个前导 `-`，DSH 重启会把日志判成 `corrupt session log`。升级后完全退出 DSH，运行 `node ~/.dsh/storages/dsh-migrate-fix-session-dirnames.mjs`（插件启动后会自动放好；也可以直接跑包里的 `tools/fix-session-dirnames.mjs`）即可把已有目录移正，脚本会把改动清单写到 `~/.dsh/trash/`。
 
+> 如果你在 **0.10.4 或更早版本**改路径后遇到「所有工作区消失 / 新建工作区不可用」：先完全退出 DSH，再运行 `node ~/.dsh/storages/dsh-migrate-fix-workspace-registry.mjs`（或包里的 `tools/fix-workspace-registry.mjs`）修复工作区登记表；脚本会先备份到 `~/.dsh/trash/`，支持 `--dry` 预览。
+
 ## 兼容模式
 
 某些会话导入后打不开，或打开后没法续聊。插件会在导入时**自动识别并处理**这类会话，不需要手动开关：
@@ -129,6 +131,8 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 | [@ChexLant](https://github.com/ChexLant) | 报告展开 fork 会话后导入不可读（[#3](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/3)），定位到 unseeded 会话残留 `inherited` end-seed 标记，已在 0.10.0 修复 |
 | [@xinink](https://github.com/xinink) | 报告「切换工作区位置」后会话目录名多一个前导 `-`，DSH 重启判成 `corrupt session log`（[#4](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/4)），0.10.3 按 DSH `projectKey()` 重写编码并附带离线修复工具 |
 | [@ChexLant](https://github.com/ChexLant) | 报告长会话裁剪后导入报 `developer/message headerSeq must reference an earlier request/header`（[#5](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/5)），0.10.4 在写盘前清理悬空 `headerSeq`，消息本身保留 |
+| [@Jair0824](https://github.com/Jair0824) | 报告切换工作区位置后所有工作区消失、新建工作区不可用（[#6](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/6)），0.10.5 把工作区登记延后到重启后统一 attach/detach，并附带注册表修复工具 |
+| [@ChexLant](https://github.com/ChexLant) | 报告两台机器来回导入会不断产生打不开的「（分叉）」会话（[#7](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/7)），0.10.5 修正比较口径、稳定占位头并重映射分叉标题引用 |
 | 一位用户 | 报告导出含有超大文件的项目时失败（ZIP 4 GiB 上限），0.10.2 增加超限文件清单、包外存放与导入自动还原 |
 
 > 报告缺陷或提出建议被采纳后，会记在这里，同时写进对应版本的 Release 说明。
@@ -147,6 +151,7 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 - `client.js`：Client 半边。注册 `settings.section` 的 `migration` 页签，纯 React 无构建
 - `tools/fix-workspace-sessions.mjs`：离线修复脚本（DSH 关闭后运行），把「日志头已指向工作区路径、但登记表里没挂上」的会话补登记；顺带修复首帧多行等旧日志格式问题
 - `tools/fix-session-dirnames.mjs`：离线修复脚本（DSH 关闭后运行），按 `header.cwd` 重新计算会话目录名，修正 0.10.2 及更早版本在 `/` 路径上写出的多余前导 `-`
+- `tools/fix-workspace-registry.mjs`：离线修复脚本（DSH 关闭后运行），修正工作区登记表的重复归属、归档冲突、缺前缀与顺序/表不一致，先备份再原子写回
 
 仓库只包含运行需要的文件。开发用的自检脚本（路由、客户端渲染、跨系统端到端、兼容模式等）不随包发布，也不在仓库里，因此这里不列具体命令。
 ## License
