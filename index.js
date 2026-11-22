@@ -393,20 +393,97 @@ export function apply(ctx, config = {}) {
    * 优先复用日志里现存的 system/message 内容（通常是切换审批策略时重发的系统
    * 提示词），插到第一个 step/start 之后，让 turn/step 上下文保持有效。
    */
-  function ensureProtectedHead(events) {
+  /** A placeholder head is legal for DSH only when its source says system-prompt.
+   *  Older imports wrote `system-prompt-placeholder`, which DSH rejects on restore;
+   *  these helpers both normalize old logs and avoid cloning a placeholder. */
+  function isPlaceholderSystemMessage(message) {
+    const source = message && message.source
+    return Boolean(
+      source
+      && (
+        source.kind === 'system-prompt-placeholder'
+        || (source.kind === 'system-prompt' && source.placeholder === true)
+      ),
+    )
+  }
+
+  function normalizeSystemPromptSources(events) {
+    let repaired = 0
+    const normalized = events.map((event) => {
+      if (!event || String(event.type) !== 'system/message' || !event.data || !event.data.message) return event
+      const source = event.data.message.source
+      if (source && source.kind === 'system-prompt') return event
+      repaired += 1
+      return {
+        ...event,
+        data: {
+          ...event.data,
+          message: {
+            ...event.data.message,
+            source: { kind: 'system-prompt', placeholder: true },
+          },
+        },
+      }
+    })
+    return { events: normalized, repaired }
+  }
+
+  function cloneHeadMessage(message) {
+    const clone = JSON.parse(JSON.stringify(message))
+    const digest = createHash('sha256').update(`dsh-migrate-head:${stableStringify(clone)}`).digest('hex').slice(0, 24)
+    clone.id = `head-${digest}`
+    return clone
+  }
+
+  /** The last real system prompt in a log, before trimming can drop it. */
+  function lastRealSystemPrompt(events) {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const event = events[i]
+      if (!event || String(event.type) !== 'system/message') continue
+      const message = event.data && event.data.message
+      if (!message || !message.source || message.source.kind !== 'system-prompt') continue
+      if (message.source.placeholder === true) continue
+      if (Array.isArray(message.content) && message.content.length > 0) return message
+    }
+    return null
+  }
+
+  function ensureProtectedHead(events, options = {}) {
+    const normalized = normalizeSystemPromptSources(events)
+    events = normalized.events
+    let repairedCount = normalized.repaired
     const firstSurfaceIndex = events.findIndex((event) => event && event.surfaceOp !== undefined)
     if (firstSurfaceIndex >= 0 && String(events[firstSurfaceIndex].type) === 'system/message') {
-      return { events, inserted: 0 }
+      // A trimmed log may have lost the real prompt and kept only the placeholder
+      // from an earlier import. Prefer the prompt we captured before trimming.
+      const headMessage = events[firstSurfaceIndex].data && events[firstSurfaceIndex].data.message
+      const fallback = options.fallbackMessage
+      if (isPlaceholderSystemMessage(headMessage) && fallback && fallback.source && fallback.source.kind === 'system-prompt') {
+        const replacement = cloneHeadMessage(fallback)
+        const next = [...events]
+        next[firstSurfaceIndex] = {
+          ...events[firstSurfaceIndex],
+          data: { ...events[firstSurfaceIndex].data, message: replacement },
+        }
+        repairedCount += 1
+        return { events: next, inserted: 0, repaired: repairedCount, usedTemplate: true }
+      }
+      return { events, inserted: 0, repaired: repairedCount }
     }
-    const template = events.find((event) => event && String(event.type) === 'system/message' && event.data && event.data.message)
+    const template = events.find((event) => {
+      if (!event || String(event.type) !== 'system/message' || !event.data || !event.data.message) return false
+      const source = event.data.message.source
+      return Boolean(source && source.kind === 'system-prompt' && source.placeholder !== true)
+    })
+    const fallback = options.fallbackMessage
+    const realFallback = fallback && fallback.source && fallback.source.kind === 'system-prompt' && fallback.source.placeholder !== true
+      ? fallback
+      : null
     let message
     if (template) {
-      message = JSON.parse(JSON.stringify(template.data.message))
-      // Keep a deterministic identity (same template => same id on every machine)
-      // but not the template's own id, so the copied head is not mistaken for a
-      // duplicate of the message it was cloned from.
-      const digest = createHash('sha256').update(`dsh-migrate-head:${stableStringify(message)}`).digest('hex').slice(0, 24)
-      message.id = `head-${digest}`
+      message = cloneHeadMessage(template.data.message)
+    } else if (realFallback) {
+      message = cloneHeadMessage(realFallback)
     } else {
       const text = '（系统提示词未随迁移包保留）'
       // Deterministic id/time: the same missing head must produce byte-identical
@@ -414,7 +491,10 @@ export function apply(ctx, config = {}) {
       const digest = createHash('sha256').update(`dsh-migrate-placeholder:${text}`).digest('hex').slice(0, 24)
       message = {
         role: 'system',
-        source: { kind: 'system-prompt-placeholder' },
+        // DSH v4 requires every system/message to carry a system-prompt source.
+        // `placeholder` is inert metadata used only to ignore it while comparing
+        // imports; the source kind itself must stay legal.
+        source: { kind: 'system-prompt', placeholder: true },
         content: [{ type: 'text', text }],
         id: `placeholder-${digest}`,
       }
@@ -432,7 +512,7 @@ export function apply(ctx, config = {}) {
       data: { turn: context.turn, step: context.step, message },
     }
     const next = [...events.slice(0, insertAt), inserted, ...events.slice(insertAt)]
-    return { events: renumberEvents(next, null), inserted: 1, usedTemplate: Boolean(template) }
+    return { events: renumberEvents(next, null), inserted: 1, repaired: repairedCount, usedTemplate: Boolean(template || realFallback) }
   }
   /**
    * 会话太长时只保留最近若干回合：模型窗口装不下整段历史，硬导入的结果就是
@@ -460,6 +540,59 @@ export function apply(ctx, config = {}) {
     }
     const last = events.slice(turns[turns.length - 1])
     return { kept: [...head, ...last], dropped: turns[turns.length - 1], startSeq: turns[turns.length - 1], turns: 1, headKept: head.length }
+  }
+
+  /** Last title event in a log, kept before trimming so a long session stays named. */
+  function lastSessionTitle(events) {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const event = events[i]
+      if (event && String(event.type) === 'session/title' && event.data && typeof event.data.title === 'string' && event.data.title) return event
+    }
+    return null
+  }
+
+  /**
+   * Re-add the title after trimming dropped every session/title event. References
+   * into dropped events are removed; the reference-free title is still readable
+   * and keeps the session's original name.
+   */
+  function restoreSessionTitle(events, original) {
+    if (!original || !original.data || typeof original.data.title !== 'string' || !original.data.title) {
+      return { events, restored: false }
+    }
+    let lastSeq = -1
+    for (const event of events) {
+      const seq = Number(event && event.seq)
+      if (Number.isFinite(seq) && seq > lastSeq) lastSeq = seq
+    }
+    const seq = lastSeq + 1
+    const userSeqs = new Set(
+      events
+        .filter((event) => event && String(event.type) === 'user/message')
+        .map((event) => Number(event.seq))
+        .filter((value) => Number.isFinite(value)),
+    )
+    const seen = new Set()
+    const messageSeqs = []
+    if (Array.isArray(original.data.messageSeqs)) {
+      for (const value of original.data.messageSeqs) {
+        const ref = Number(value)
+        if (!Number.isFinite(ref) || ref >= seq || !userSeqs.has(ref) || seen.has(ref)) continue
+        seen.add(ref)
+        messageSeqs.push(ref)
+      }
+    }
+    const source = original.data.source && typeof original.data.source === 'object'
+      ? original.data.source
+      : { kind: 'fallback' }
+    const neighbor = events[events.length - 1]
+    const restored = {
+      type: 'session/title',
+      seq,
+      time: Number.isFinite(Number(original.time)) ? Number(original.time) : Number(neighbor?.time ?? 0),
+      data: { title: original.data.title, messageSeqs, source },
+    }
+    return { events: [...events, restored], restored: true }
   }
   /**
    * 旧版 DSH 在压缩时会重放早先的 tool/result 等事件，它们带着旧 turn/step 却落在
@@ -503,6 +636,79 @@ export function apply(ctx, config = {}) {
       count += 1
     }
     return count
+  }
+
+  // 导入的会话默认跟随本机默认模型。旧机器上的 provider（典型是 deepseek-official）
+  // 在新机器上往往没有凭据：会话能导入、能打开，但一发消息就报鉴权或
+  // "DeepSeek Messages transport failed"。迁移插件只搬数据，不搬凭据，所以这里
+  // 在会话日志尾部补一条 model/selection，把会话的模型选择落到本机默认路由上。
+  // 宿主没有 agentDefaultModel 服务（或它没有默认值）时保持原样：插件不猜模型。
+  const modelRouteMode = config.modelRoute === 'keep' ? 'keep' : 'target-default'
+
+  /** 本机默认模型路由；拿不到时返回 null。 */
+  function targetModelRoute() {
+    if (modelRouteMode === 'keep') return null
+    try {
+      const defaults = ctx.get('agentDefaultModel')
+      if (!defaults || typeof defaults.currentSelection !== 'function') return null
+      const selection = defaults.currentSelection()
+      const provider = selection && typeof selection.provider === 'string' ? selection.provider : ''
+      const model = selection && typeof selection.model === 'string' ? selection.model : ''
+      if (!provider || !model) return null
+      const effort = selection && typeof selection.reasoningEffort === 'string' ? selection.reasoningEffort : ''
+      return { provider, model, ...(effort ? { reasoningEffort: effort } : {}) }
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 会话日志里最后一次生效的模型选择，语义与宿主的 modelSelection 投影一致：
+   * `model/selection` 写入待生效的选择，命中同一路由的 `request/header` 把它清掉。
+   * 这里只比 provider/model（路由），不比 reasoningEffort。
+   */
+  function recordedRoute(events) {
+    let lastUsed = null
+    let pending = null
+    for (const event of events) {
+      const type = event && typeof event.type === 'string' ? event.type : ''
+      if (type === 'model/selection') {
+        const data = event.data
+        if (data && typeof data.provider === 'string' && typeof data.model === 'string') {
+          pending = { provider: data.provider, model: data.model }
+        }
+        continue
+      }
+      if (type !== 'request/header') continue
+      const requestConfig = event.data && event.data.header ? event.data.header.config : null
+      if (!requestConfig || typeof requestConfig.provider !== 'string' || typeof requestConfig.model !== 'string') continue
+      lastUsed = { provider: requestConfig.provider, model: requestConfig.model }
+      if (pending && pending.provider === lastUsed.provider && pending.model === lastUsed.model) pending = null
+    }
+    return pending ?? lastUsed
+  }
+
+  /**
+   * 给导入的事件序列补一条本机默认模型选择。
+   * 已经指向同一路由时不动，避免每次增量导入都制造一条切换记录。
+   * @returns 追加后的事件（或原数组）以及是否发生了切换。
+   */
+  function withTargetRoute(events, route) {
+    if (!Array.isArray(events) || events.length === 0 || route === null) return { events, changed: false }
+    const recorded = recordedRoute(events)
+    if (recorded !== null && recorded.provider === route.provider && recorded.model === route.model) {
+      return { events, changed: false }
+    }
+    let lastSeq = -1
+    for (const event of events) {
+      const seq = Number(event && event.seq)
+      if (Number.isFinite(seq) && seq > lastSeq) lastSeq = seq
+    }
+    return {
+      events: [...events, { type: 'model/selection', seq: lastSeq + 1, time: Date.now(), data: { ...route } }],
+      changed: true,
+      selection: route,
+    }
   }
 
   async function probeLastImport() {
@@ -798,6 +1004,69 @@ export function apply(ctx, config = {}) {
     return (crc ^ 0xffffffff) >>> 0
   }
 
+  function crc32Update(crc, buffer) {
+    let value = (crc ^ 0xffffffff) >>> 0
+    for (let i = 0; i < buffer.length; i += 1) value = CRC_TABLE[(value ^ buffer[i]) & 0xff] ^ (value >>> 8)
+    return (value ^ 0xffffffff) >>> 0
+  }
+
+  function buildZip64Extra(values) {
+    if (values.length === 0) return Buffer.alloc(0)
+    const extra = Buffer.alloc(4 + values.length * 8)
+    extra.writeUInt16LE(0x0001, 0)
+    extra.writeUInt16LE(values.length * 8, 2)
+    for (let i = 0; i < values.length; i += 1) extra.writeBigUInt64LE(BigInt(values[i]), 4 + i * 8)
+    return extra
+  }
+
+  async function readExactly(handle, buffer, position, length, label) {
+    let done = 0
+    while (done < length) {
+      const { bytesRead } = await handle.read(buffer, done, length - done, position + done)
+      if (bytesRead <= 0) throw new Error(`${label}读取不完整`)
+      done += bytesRead
+    }
+  }
+
+  async function fileCrc32(file) {
+    const handle = await fsp.open(file, 'r')
+    try {
+      const buffer = Buffer.allocUnsafe(1 << 20)
+      let position = 0
+      let crc = 0
+      for (;;) {
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, position)
+        if (bytesRead <= 0) break
+        crc = crc32Update(crc, buffer.subarray(0, bytesRead))
+        position += bytesRead
+      }
+      return crc
+    } finally {
+      await handle.close().catch(() => {})
+    }
+  }
+
+  async function streamFileToHandle(source, targetHandle, size) {
+    const handle = await fsp.open(source, 'r')
+    try {
+      const buffer = Buffer.allocUnsafe(Math.min(1 << 20, Math.max(1, size)))
+      let position = 0
+      while (position < size) {
+        const length = Math.min(buffer.length, size - position)
+        const { bytesRead } = await handle.read(buffer, 0, length, position)
+        if (bytesRead <= 0) throw new Error(`文件在导出过程中变短：${source}`)
+        let written = 0
+        while (written < bytesRead) {
+          const result = await targetHandle.write(buffer, written, bytesRead - written)
+          written += result.bytesWritten
+        }
+        position += bytesRead
+      }
+    } finally {
+      await handle.close().catch(() => {})
+    }
+  }
+
   /** Collect every regular file under `root`, as POSIX-style relative names. */
   async function collectBundleFiles(root, prefix = '') {
     const out = []
@@ -823,107 +1092,132 @@ export function apply(ctx, config = {}) {
     let offset = 0
     try {
       for (const name of names) {
-        const data = await fsp.readFile(join(root, name))
+        const filePath = join(root, name)
+        const stats = await fsp.stat(filePath)
+        const size = stats.size
         const nameBytes = Buffer.from(name, 'utf8')
-        const crc = crc32(data)
+        const needsZip64Size = size >= 0xffffffff
+        const small = size <= 8 * 1024 * 1024
+        const data = small ? await fsp.readFile(filePath) : null
+        const crc = small ? crc32(data) : await fileCrc32(filePath)
+        const localExtra = needsZip64Size ? buildZip64Extra([size, size]) : Buffer.alloc(0)
         const local = Buffer.alloc(30)
         local.writeUInt32LE(0x04034b50, 0)
-        local.writeUInt16LE(20, 4)
+        local.writeUInt16LE(needsZip64Size ? 45 : 20, 4)
         local.writeUInt16LE(0x0800, 6)
         local.writeUInt16LE(0, 8)
         local.writeUInt16LE(0, 10)
         local.writeUInt16LE(0, 12)
         local.writeUInt32LE(crc, 14)
-        local.writeUInt32LE(data.length, 18)
-        local.writeUInt32LE(data.length, 22)
+        local.writeUInt32LE(needsZip64Size ? 0xffffffff : size, 18)
+        local.writeUInt32LE(needsZip64Size ? 0xffffffff : size, 22)
         local.writeUInt16LE(nameBytes.length, 26)
-        local.writeUInt16LE(0, 28)
+        local.writeUInt16LE(localExtra.length, 28)
         const entryOffset = offset
         await handle.write(local)
         await handle.write(nameBytes)
-        if (data.length > 0) await handle.write(data)
-        offset += local.length + nameBytes.length + data.length
-        central.push({ name: nameBytes, crc, size: data.length, offset: entryOffset })
+        if (localExtra.length > 0) await handle.write(localExtra)
+        if (data) {
+          if (data.length > 0) await handle.write(data)
+        } else if (size > 0) {
+          await streamFileToHandle(filePath, handle, size)
+        }
+        offset += local.length + nameBytes.length + localExtra.length + size
+        central.push({ name: nameBytes, crc, size, offset: entryOffset })
       }
       const centralStart = offset
       for (const entry of central) {
+        const needsZip64Size = entry.size >= 0xffffffff
+        const needsZip64Offset = entry.offset >= 0xffffffff
+        const needsZip64 = needsZip64Size || needsZip64Offset
         const header = Buffer.alloc(46)
         header.writeUInt32LE(0x02014b50, 0)
-        header.writeUInt16LE(20, 4)
-        header.writeUInt16LE(20, 6)
+        header.writeUInt16LE(needsZip64 ? 45 : 20, 4)
+        header.writeUInt16LE(needsZip64 ? 45 : 20, 6)
         header.writeUInt16LE(0x0800, 8)
         header.writeUInt16LE(0, 10)
         header.writeUInt16LE(0, 12)
         header.writeUInt16LE(0, 14)
         header.writeUInt32LE(entry.crc, 16)
-        header.writeUInt32LE(entry.size, 20)
-        header.writeUInt32LE(entry.size, 24)
+        header.writeUInt32LE(needsZip64Size ? 0xffffffff : entry.size, 20)
+        header.writeUInt32LE(needsZip64Size ? 0xffffffff : entry.size, 24)
         header.writeUInt16LE(entry.name.length, 28)
-        header.writeUInt16LE(0, 30)
+        const extraValues = []
+        if (needsZip64Size) extraValues.push(entry.size, entry.size)
+        if (needsZip64Offset) extraValues.push(entry.offset)
+        const centralExtra = buildZip64Extra(extraValues)
+        header.writeUInt16LE(centralExtra.length, 30)
         header.writeUInt16LE(0, 32)
         header.writeUInt16LE(0, 34)
         header.writeUInt16LE(0, 36)
         header.writeUInt32LE(0, 38)
-        header.writeUInt32LE(entry.offset, 42)
+        header.writeUInt32LE(needsZip64Offset ? 0xffffffff : entry.offset, 42)
         await handle.write(header)
         await handle.write(entry.name)
-        offset += header.length + entry.name.length
+        if (centralExtra.length > 0) await handle.write(centralExtra)
+        offset += header.length + entry.name.length + centralExtra.length
+      }
+
+      const centralSize = offset - centralStart
+      const needsZip64End = names.length >= 0xffff || centralSize >= 0xffffffff || centralStart >= 0xffffffff
+      if (needsZip64End) {
+        const zip64Start = offset
+        const zip64 = Buffer.alloc(56)
+        zip64.writeUInt32LE(0x06064b50, 0)
+        zip64.writeBigUInt64LE(44n, 4)
+        zip64.writeUInt16LE(45, 12)
+        zip64.writeUInt16LE(45, 14)
+        zip64.writeUInt32LE(0, 16)
+        zip64.writeUInt32LE(0, 20)
+        zip64.writeBigUInt64LE(BigInt(names.length), 24)
+        zip64.writeBigUInt64LE(BigInt(names.length), 32)
+        zip64.writeBigUInt64LE(BigInt(centralSize), 40)
+        zip64.writeBigUInt64LE(BigInt(centralStart), 48)
+        await handle.write(zip64)
+        const locator = Buffer.alloc(20)
+        locator.writeUInt32LE(0x07064b50, 0)
+        locator.writeUInt32LE(0, 4)
+        locator.writeBigUInt64LE(BigInt(zip64Start), 8)
+        locator.writeUInt32LE(1, 16)
+        await handle.write(locator)
+        offset += 56 + 20
       }
       const end = Buffer.alloc(22)
       end.writeUInt32LE(0x06054b50, 0)
       end.writeUInt16LE(0, 4)
       end.writeUInt16LE(0, 6)
-      end.writeUInt16LE(central.length, 8)
-      end.writeUInt16LE(central.length, 10)
-      end.writeUInt32LE(offset - centralStart, 12)
-      end.writeUInt32LE(centralStart, 16)
+      end.writeUInt16LE(needsZip64End ? 0xffff : central.length, 8)
+      end.writeUInt16LE(needsZip64End ? 0xffff : central.length, 10)
+      end.writeUInt32LE(centralSize >= 0xffffffff ? 0xffffffff : centralSize, 12)
+      end.writeUInt32LE(centralStart >= 0xffffffff ? 0xffffffff : centralStart, 16)
       end.writeUInt16LE(0, 20)
       await handle.write(end)
+      offset += 22
     } finally {
       await handle.close()
     }
-    return { entries: names.length, bytes: offset + 22 }
+    return { entries: names.length, bytes: offset }
   }
 
   /** Extract a stored ZIP archive into `target`; refuses paths that escape it. */
   async function readBundleArchive(archive, target) {
-    const buffer = await fsp.readFile(archive)
-    const endIndex = (() => {
-      for (let i = buffer.length - 22; i >= 0 && i >= buffer.length - 22 - 65535; i -= 1) {
-        if (buffer.readUInt32LE(i) === 0x06054b50) return i
+    const reader = await openArchiveReader(archive)
+    try {
+      let written = 0
+      for (const name of reader.names()) {
+        const safeName = name.replace(/\\/g, '/')
+        if (safeName.startsWith('/') || safeName.split('/').includes('..')) {
+          throw new Error(`迁移包里有非法路径：${name}`)
+        }
+        const destination = join(target, ...safeName.split('/'))
+        await fsp.mkdir(dirname(destination), { recursive: true })
+        await reader.copyEntry(name, destination)
+        written += 1
       }
-      return -1
-    })()
-    if (endIndex < 0) throw new Error('不是有效的迁移包文件（缺少 ZIP 结束记录）')
-    const count = buffer.readUInt16LE(endIndex + 10)
-    let pointer = buffer.readUInt32LE(endIndex + 16)
-    let written = 0
-    for (let index = 0; index < count; index += 1) {
-      if (buffer.readUInt32LE(pointer) !== 0x02014b50) throw new Error('迁移包目录记录损坏')
-      const method = buffer.readUInt16LE(pointer + 10)
-      const size = buffer.readUInt32LE(pointer + 20)
-      const nameLength = buffer.readUInt16LE(pointer + 28)
-      const extraLength = buffer.readUInt16LE(pointer + 30)
-      const commentLength = buffer.readUInt16LE(pointer + 32)
-      const localOffset = buffer.readUInt32LE(pointer + 42)
-      const name = buffer.subarray(pointer + 46, pointer + 46 + nameLength).toString('utf8')
-      pointer += 46 + nameLength + extraLength + commentLength
-      if (name.endsWith('/')) continue
-      const safeName = name.replace(/\\/g, '/')
-      if (safeName.startsWith('/') || safeName.split('/').includes('..')) {
-        throw new Error(`迁移包里有非法路径：${name}`)
-      }
-      if (method !== 0) throw new Error(`迁移包条目使用了不支持的压缩方式（${method}）：${name}`)
-      if (buffer.readUInt32LE(localOffset) !== 0x04034b50) throw new Error(`迁移包条目损坏：${name}`)
-      const localNameLength = buffer.readUInt16LE(localOffset + 26)
-      const localExtraLength = buffer.readUInt16LE(localOffset + 28)
-      const dataStart = localOffset + 30 + localNameLength + localExtraLength
-      const destination = join(target, ...safeName.split('/'))
-      await fsp.mkdir(dirname(destination), { recursive: true })
-      await fsp.writeFile(destination, buffer.subarray(dataStart, dataStart + size))
-      written += 1
+      return { entries: written }
+    } finally {
+      await reader.close()
     }
-    return { entries: written }
   }
 
   /** True when the path names a single-file bundle rather than a folder. */
@@ -942,54 +1236,146 @@ export function apply(ctx, config = {}) {
       const size = (await handle.stat()).size
       const tailLength = Math.min(size, 66_000)
       const tail = Buffer.alloc(tailLength)
-      await handle.read(tail, 0, tailLength, size - tailLength)
+      await readExactly(handle, tail, size - tailLength, tailLength, 'ZIP 结束记录')
       let endIndex = -1
       for (let i = tail.length - 22; i >= 0; i -= 1) {
-        if (tail.readUInt32LE(i) === 0x06054b50) {
+        if (tail.readUInt32LE(i) === 0x06054b50 && i + 22 + tail.readUInt16LE(i + 20) === tail.length) {
           endIndex = i
           break
         }
       }
       if (endIndex < 0) throw new Error('不是有效的迁移包文件（缺少 ZIP 结束记录）')
-      const count = tail.readUInt16LE(endIndex + 10)
-      const directorySize = tail.readUInt32LE(endIndex + 12)
-      const directoryOffset = tail.readUInt32LE(endIndex + 16)
+      let count = tail.readUInt16LE(endIndex + 10)
+      let directorySize = tail.readUInt32LE(endIndex + 12)
+      let directoryOffset = tail.readUInt32LE(endIndex + 16)
+      if (endIndex >= 20 && tail.readUInt32LE(endIndex - 20) === 0x07064b50) {
+        const zip64Offset = Number(tail.readBigUInt64LE(endIndex - 12))
+        if (!Number.isSafeInteger(zip64Offset) || zip64Offset < 0 || zip64Offset + 56 > size) {
+          throw new Error('迁移包 ZIP64 结束记录偏移无效')
+        }
+        const zip64 = Buffer.alloc(56)
+        await readExactly(handle, zip64, zip64Offset, 56, 'ZIP64 结束记录')
+        if (zip64.readUInt32LE(0) !== 0x06064b50) throw new Error('迁移包 ZIP64 结束记录损坏')
+        if (zip64.readUInt32LE(16) !== 0 || zip64.readUInt32LE(20) !== 0) throw new Error('不支持分卷迁移包')
+        count = Number(zip64.readBigUInt64LE(32))
+        directorySize = Number(zip64.readBigUInt64LE(40))
+        directoryOffset = Number(zip64.readBigUInt64LE(48))
+      } else if (directorySize === 0xffffffff || directoryOffset === 0xffffffff) {
+        throw new Error('迁移包缺少 ZIP64 定位符')
+      }
+      if (!Number.isSafeInteger(count) || count < 0 || !Number.isSafeInteger(directorySize) || directorySize < 0
+        || !Number.isSafeInteger(directoryOffset) || directoryOffset < 0
+        || directoryOffset + directorySize > size || directorySize > 1024 * 1024 * 1024) {
+        throw new Error('迁移包目录偏移或大小无效')
+      }
       const directory = Buffer.alloc(directorySize)
-      await handle.read(directory, 0, directorySize, directoryOffset)
+      if (directorySize > 0) await readExactly(handle, directory, directoryOffset, directorySize, '迁移包目录')
+      if (count > Math.floor(directorySize / 46)) throw new Error('迁移包目录记录损坏')
       const entries = new Map()
       let pointer = 0
       for (let index = 0; index < count; index += 1) {
         if (directory.readUInt32LE(pointer) !== 0x02014b50) throw new Error('迁移包目录记录损坏')
         const method = directory.readUInt16LE(pointer + 10)
-        const entrySize = directory.readUInt32LE(pointer + 20)
+        let compressed = directory.readUInt32LE(pointer + 20)
+        let uncompressed = directory.readUInt32LE(pointer + 24)
         const nameLength = directory.readUInt16LE(pointer + 28)
         const extraLength = directory.readUInt16LE(pointer + 30)
         const commentLength = directory.readUInt16LE(pointer + 32)
-        const localOffset = directory.readUInt32LE(pointer + 42)
+        let diskStart = directory.readUInt16LE(pointer + 34)
+        let localOffset = directory.readUInt32LE(pointer + 42)
+        const recordEnd = pointer + 46 + nameLength + extraLength + commentLength
+        if (recordEnd > directory.length) throw new Error('迁移包目录记录损坏')
         const name = directory.subarray(pointer + 46, pointer + 46 + nameLength).toString('utf8')
-        pointer += 46 + nameLength + extraLength + commentLength
+        const extra = directory.subarray(pointer + 46 + nameLength, pointer + 46 + nameLength + extraLength)
+        pointer = recordEnd
+        if (compressed === 0xffffffff || uncompressed === 0xffffffff || localOffset === 0xffffffff || diskStart === 0xffff) {
+          let extraPointer = 0
+          let zip64 = null
+          while (extraPointer + 4 <= extra.length) {
+            const id = extra.readUInt16LE(extraPointer)
+            const fieldLength = extra.readUInt16LE(extraPointer + 2)
+            extraPointer += 4
+            if (extraPointer + fieldLength > extra.length) break
+            if (id === 0x0001) {
+              zip64 = extra.subarray(extraPointer, extraPointer + fieldLength)
+              break
+            }
+            extraPointer += fieldLength
+          }
+          if (!zip64) throw new Error(`迁移包条目缺少 ZIP64 扩展字段：${name}`)
+          let zipPointer = 0
+          const take64 = () => {
+            if (zipPointer + 8 > zip64.length) throw new Error(`迁移包条目 ZIP64 扩展字段不完整：${name}`)
+            const value = Number(zip64.readBigUInt64LE(zipPointer))
+            zipPointer += 8
+            if (!Number.isSafeInteger(value) || value < 0) throw new Error(`迁移包条目大小无效：${name}`)
+            return value
+          }
+          if (uncompressed === 0xffffffff) uncompressed = take64()
+          if (compressed === 0xffffffff) compressed = take64()
+          if (localOffset === 0xffffffff) localOffset = take64()
+          if (diskStart === 0xffff) {
+            if (zipPointer + 4 > zip64.length) throw new Error(`迁移包条目 ZIP64 扩展字段不完整：${name}`)
+            diskStart = zip64.readUInt32LE(zipPointer)
+          }
+        }
+        if (diskStart !== 0) throw new Error('不支持分卷迁移包')
         if (name.endsWith('/')) continue
-        entries.set(name, { method, size: entrySize, offset: localOffset })
+        if (compressed !== uncompressed) throw new Error(`迁移包条目压缩大小不一致：${name}`)
+        if (uncompressed > size || localOffset + 30 > size) throw new Error(`迁移包条目偏移无效：${name}`)
+        entries.set(name, { method, size: uncompressed, offset: localOffset })
       }
       const readEntry = async (name) => {
         const entry = entries.get(name)
         if (!entry) return null
         if (entry.method !== 0) throw new Error(`迁移包条目使用了不支持的压缩方式：${name}`)
         const header = Buffer.alloc(30)
-        await handle.read(header, 0, 30, entry.offset)
+        await readExactly(handle, header, entry.offset, 30, `迁移包条目头（${name}）`)
         if (header.readUInt32LE(0) !== 0x04034b50) throw new Error(`迁移包条目损坏：${name}`)
         const nameLength = header.readUInt16LE(26)
         const extraLength = header.readUInt16LE(28)
         const start = entry.offset + 30 + nameLength + extraLength
+        if (start + entry.size > size) throw new Error(`迁移包条目数据不完整：${name}`)
         const data = Buffer.alloc(entry.size)
-        if (entry.size > 0) await handle.read(data, 0, entry.size, start)
+        if (entry.size > 0) await readExactly(handle, data, start, entry.size, `迁移包条目（${name}）`)
         return data
+      }
+      const copyEntry = async (name, destination) => {
+        const entry = entries.get(name)
+        if (!entry) return 0
+        if (entry.method !== 0) throw new Error(`迁移包条目使用了不支持的压缩方式：${name}`)
+        const header = Buffer.alloc(30)
+        await readExactly(handle, header, entry.offset, 30, `迁移包条目头（${name}）`)
+        if (header.readUInt32LE(0) !== 0x04034b50) throw new Error(`迁移包条目损坏：${name}`)
+        const nameLength = header.readUInt16LE(26)
+        const extraLength = header.readUInt16LE(28)
+        const start = entry.offset + 30 + nameLength + extraLength
+        if (start + entry.size > size) throw new Error(`迁移包条目数据不完整：${name}`)
+        const out = await fsp.open(destination, 'w')
+        try {
+          const buffer = Buffer.allocUnsafe(Math.min(1 << 20, Math.max(1, entry.size)))
+          let position = 0
+          while (position < entry.size) {
+            const length = Math.min(buffer.length, entry.size - position)
+            await readExactly(handle, buffer, start + position, length, `迁移包条目（${name}）`)
+            let written = 0
+            while (written < length) {
+              const result = await out.write(buffer, written, length - written)
+              written += result.bytesWritten
+            }
+            position += length
+          }
+        } finally {
+          await out.close()
+        }
+        return entry.size
       }
       return {
         names: () => [...entries.keys()],
         has: (name) => entries.has(name),
         sizeOf: (name) => (entries.get(name) ? entries.get(name).size : 0),
         read: readEntry,
+        copyEntry,
         list: (prefix) => [...entries.keys()].filter((name) => name.startsWith(prefix)),
         close: () => handle.close(),
       }
@@ -2047,11 +2433,23 @@ async function loadSessionDocument(view, meta) {
       if (name.endsWith('.zst')) {
         const zstd = await loadZstd()
         if (!zstd) throw new Error('本机运行时不支持 zstd，无法解压会话文件')
-        return JSON.parse(zstd.zstdDecompressSync(buffer).toString('utf8'))
+        return normalizeLoadedSessionDocument(JSON.parse(zstd.zstdDecompressSync(buffer).toString('utf8')))
       }
-      return JSON.parse(buffer.toString('utf8'))
+      return normalizeLoadedSessionDocument(JSON.parse(buffer.toString('utf8')))
     }
     throw new Error(`迁移包缺少会话文件：${meta.id}`)
+  }
+
+  /**
+   * Bundles written by 0.10.5/0.10.6 may carry the obsolete
+   * `system-prompt-placeholder` source. Repair it while reading the bundle so
+   * every import path (new session, append, fork, copy) writes a legal log.
+   */
+  function normalizeLoadedSessionDocument(document) {
+    if (document && Array.isArray(document.events)) {
+      document.events = normalizeSystemPromptSources(document.events).events
+    }
+    return document
   }
 
   async function removeSessionDirs(root, id) {
@@ -2396,7 +2794,16 @@ async function loadSessionDocument(view, meta) {
   /** Log bookkeeping that each machine writes for itself, never shared content. */
   function isBookkeepingEvent(event) {
     if (!event || typeof event.type !== 'string') return false
-    return event.type.startsWith('session-log-') || event.type === 'session/end-seed'
+    // `model/selection` is a per-machine route choice (the plugin writes one on
+    // import, and the repair tool appends one to old sessions). It is neither
+    // conversation content nor something that should make two copies diverge:
+    // counting it would turn the undo button grey after a repair, and comparing
+    // it would fork a Session whose content is identical on both machines.
+    return (
+      event.type.startsWith('session-log-')
+      || event.type === 'session/end-seed'
+      || event.type === 'model/selection'
+    )
   }
 
   /**
@@ -2421,7 +2828,10 @@ async function loadSessionDocument(view, meta) {
       && event.data
       && event.data.message
       && event.data.message.source
-      && event.data.message.source.kind === 'system-prompt-placeholder'
+      && (
+        event.data.message.source.kind === 'system-prompt-placeholder'
+        || event.data.message.source.placeholder === true
+      )
     ) return true
     return false
   }
@@ -3151,7 +3561,7 @@ async function loadSessionDocument(view, meta) {
             const local = await readLocalSession(sourceId)
             const packDocument = await loadSessionDocument(view, meta)
             const packEvents = Array.isArray(packDocument.events) ? packDocument.events : []
-            const localEvents = Array.isArray(local.events) ? local.events : []
+            const localEvents = normalizeSystemPromptSources(Array.isArray(local.events) ? local.events : []).events
             const localCount = localEvents.length
             // Align on the first strict difference. A local log written by an
             // older build can carry a stray `session/end-seed`, which hides the
@@ -3184,6 +3594,16 @@ async function loadSessionDocument(view, meta) {
                       report.rewritten += stats.count
                     }
                   }
+                }
+                // The bundle may end with an old machine's `model/selection`, which
+                // would switch the session back to a provider this machine cannot
+                // authenticate. The same tail repair as the create path applies:
+                // land the final choice on this machine's default route.
+                const rerouted = withTargetRoute([...localEvents, ...tail], targetModelRoute())
+                if (rerouted.changed) {
+                  tail.push(rerouted.events[rerouted.events.length - 1])
+                  report.sessionsRerouted = (report.sessionsRerouted ?? 0) + 1
+                  report.modelRoute = rerouted.selection
                 }
                 await handle.append(tail)
                 await handle.flush()
@@ -3308,10 +3728,19 @@ async function loadSessionDocument(view, meta) {
                 `Host 未保留分叉头（parentSession=${kept.parentSession ?? '缺失'}, isSeeded=${kept.isSeeded ?? '缺失'}）`,
               )
             }
+            const branch = [...localEvents.slice(0, prefix), marker]
+            if (titleEvent) branch.push(titleEvent)
+            branch.push(...tail)
+            // A fork continues the bundle after the shared prefix, so its tail has
+            // the same old-route problem as an append. Fix the final choice before
+            // the branch is written.
+            const reroutedRoute = withTargetRoute(branch, targetModelRoute())
+            if (reroutedRoute.changed) {
+              branch.push(reroutedRoute.events[reroutedRoute.events.length - 1])
+              report.sessionsRerouted = (report.sessionsRerouted ?? 0) + 1
+              report.modelRoute = reroutedRoute.selection
+            }
             try {
-              const branch = [...localEvents.slice(0, prefix), marker]
-              if (titleEvent) branch.push(titleEvent)
-              branch.push(...tail)
               await handle.append(branch)
               await handle.flush()
             } finally {
@@ -3335,8 +3764,8 @@ async function loadSessionDocument(view, meta) {
               throw new Error(`写入后自检未通过，已删除该分叉：${error instanceof Error ? error.message : String(error)}`)
             }
             report.sessionsForked.push({ id: forkId, from: sourceId, prefix, tail: tail.length })
-            sessionCounts[forkId] = prefix + (titleEvent ? 1 : 0) + tail.length + 1
-            contentCounts[forkId] = contentEventCount([...localEvents.slice(0, prefix), marker, ...(titleEvent ? [titleEvent] : []), ...tail])
+            sessionCounts[forkId] = branch.length
+            contentCounts[forkId] = contentEventCount(branch)
             newSessionIds.push(forkId)
             const match = created.find((entry) => normalKey(header.cwd ?? '') === normalKey(entry.target))
             if (match) {
@@ -3377,6 +3806,12 @@ async function loadSessionDocument(view, meta) {
               const strippedCopy = stripInheritedSeedMarkers(copyEvents)
               copyEvents = strippedCopy.events
               if (strippedCopy.stripped > 0) report.inheritedMarkersStripped = (report.inheritedMarkersStripped ?? 0) + strippedCopy.stripped
+              const reroutedCopy = withTargetRoute(copyEvents, targetModelRoute())
+              if (reroutedCopy.changed) {
+                copyEvents = reroutedCopy.events
+                report.sessionsRerouted = (report.sessionsRerouted ?? 0) + 1
+                report.modelRoute = reroutedCopy.selection
+              }
               const copyHandle = await ctx.sessionPersistence.create(copyHeader)
               try {
                 if (copyEvents.length > 0) await copyHandle.append(copyEvents)
@@ -3577,6 +4012,12 @@ async function loadSessionDocument(view, meta) {
             // 若干回合，否则会出现「导入成功，一发消息就 CONTEXT_WINDOW_EXCEEDED」。
             const budgetChars = Number(options.contextBudgetChars) > 0 ? Number(options.contextBudgetChars) : 700_000
             const estimate = Math.round(surfaceTextLength(events) / 2)
+            // 裁剪可能把真实的 system/message 和 session/title 一起丢掉。先记下，
+            // 裁剪后再决定是否补回；否则会对一条本来有提示词的会话插入占位头，
+            // 也没有标题（issue #9）。
+            const preservedPrompt = lastRealSystemPrompt(events)
+            const preservedTitle = lastSessionTitle(events)
+            let titleNeedsRestore = false
             if (estimate > budgetChars / 2) {
               const trimmed = trimToContextBudget(events, budgetChars)
               if (trimmed.dropped > 0) {
@@ -3601,13 +4042,28 @@ async function loadSessionDocument(view, meta) {
                 report.contextTrimmedEvents = (report.contextTrimmedEvents ?? 0) + trimmed.dropped
                 report.contextTrimmedTurns = trimmed.turns ?? null
                 report.contextEstimatedTokens = Math.round(surfaceTextLength(events) / 2)
+                if (preservedTitle && !events.some((event) => event && String(event.type) === 'session/title')) {
+                  titleNeedsRestore = true
+                }
               }
             }
             // 兜底：确认表层第一条是受保护的 system/message（缺了就补一条）。
-            const head = ensureProtectedHead(events)
+            const head = ensureProtectedHead(events, { fallbackMessage: preservedPrompt })
             if (head.inserted > 0) {
               events = head.events
               report.headInserted = (report.headInserted ?? 0) + 1
+            } else if (head.events !== events) {
+              events = head.events
+            }
+            if (head.repaired > 0) {
+              report.headRepaired = (report.headRepaired ?? 0) + head.repaired
+            }
+            if (titleNeedsRestore) {
+              const restoredTitle = restoreSessionTitle(events, preservedTitle)
+              if (restoredTitle.restored) {
+                events = restoredTitle.events
+                report.titleRestored = (report.titleRestored ?? 0) + 1
+              }
             }
         }
         // v4 校验：带 data.headerSeq 的 developer/message 必须指向一条**更早的**
@@ -3651,6 +4107,16 @@ async function loadSessionDocument(view, meta) {
           events = strippedFinal.events
           if (strippedFinal.stripped > 0) {
             report.inheritedMarkersStripped = (report.inheritedMarkersStripped ?? 0) + strippedFinal.stripped
+          }
+        }
+        // 让导入后的会话直接落在本机默认模型上（旧机的 provider 在新机常常没有
+        // 凭据）。模型选择写进会话日志，投影与模型选择器都会跟着走。
+        {
+          const rerouted = withTargetRoute(events, targetModelRoute())
+          events = rerouted.events
+          if (rerouted.changed) {
+            report.sessionsRerouted = (report.sessionsRerouted ?? 0) + 1
+            report.modelRoute = rerouted.selection
           }
         }
         const handle = await ctx.sessionPersistence.create(header)

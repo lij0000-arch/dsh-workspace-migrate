@@ -44,7 +44,7 @@ dsh plugin --profile desktop add dsh-workspace-migrate
 
 导入完成后**完全退出 DSH 再打开**（含托盘），侧栏和缓存才会完全刷新。
 
-单包上限 4 GiB：.dshmig 是 ZIP，单个文件（以及整包累计）不能超过 4 GiB。导出遇到超限文件会自动跳过，并在包旁边生成 <包名>.large/ 目录和 large-files.json，列出哪些文件没进包、应放到哪个相对路径；把这些文件按路径放进 .large/ 目录即可，导入时会自动还原，不补也不影响其它文件。
+单包/单文件默认上限 4 GiB：超过上限的文件会自动跳过，并在包旁边生成 <包名>.large/ 目录和 large-files.json，列出哪些文件没进包、应放到哪个相对路径；把这些文件按路径放进 .large/ 目录即可，导入时会自动还原，不补也不影响其它文件。ZIP 读写已支持 ZIP64，单个迁移包可以包含超过 65,535 个条目。
 
 ## 几种常见情况
 
@@ -67,11 +67,12 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 - 读 `~/.dsh` 里的工作区登记与会话日志，读出项目文件、附件
 - 导入时通过 `sessionPersistence` / `workspaceRegistry` 重建，不直接改数据库文件
 - 路径改写：把旧机器的绝对路径换成新路径，否则续聊时模型会去找不存在的文件
+- 模型路由：导入的会话默认跟随本机默认模型，避免旧机的 provider 在新机上没有凭据（见「导入后的模型路由」）
 
 **不会做的事**
 
 - **不联网**：没有上传、没有遥测、没有远程接口，所有操作都在本机完成
-- **不迁移凭据**：`~/.dsh/.credentials.yaml` 不进包，新机器需要重新登录
+- **不迁移凭据**：`~/.dsh/.credentials.yaml` 不进包，新机器需要重新登录（所以会话的模型路由也要跟着换，见下）
 - **不执行安装**：插件清单只是文字，安装命令由你在对话里确认后执行
 - **不删除会话**：DSH 没有删除 API；撤销只是移到 `~/.dsh/trash/`
 
@@ -81,7 +82,7 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 - 子代理会话不带（它们在 DSH 里本来就不显示）
 - 跨系统的自动化测试覆盖了路径改写、分隔符转换、Windows 非法文件名清洗，但真机只有 Windows 验证过；迁到 Mac/Linux 建议先小批量试
 - 体检的准确性依赖【导入到】目录：留空时路径比对只能用启发式，带空格的旧路径可能被判成「两边都有新增」
-- 单包上限 4 GiB（ZIP32 限制）：更大的文件不会进包，导出会在包旁生成 <包名>.large/ 并列出应放的相对路径，按提示放进去即可，导入时自动还原
+- 单包/单文件默认上限 4 GiB（超过上限的文件仍走 `<包名>.large/` 手动补齐；ZIP64 已支持超过 65,535 个条目）：更大的文件不会进包，导出会在包旁生成 <包名>.large/ 并列出应放的相对路径，按提示放进去即可，导入时自动还原
 
 ## 会话路径（本机功能）
 
@@ -121,6 +122,29 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 
 结果卡片会写明本次做了哪些调整（例如「会话过长，已只保留最近 N 个回合」）。如果某条会话确实需要完整历史，可以在旧机器上把它拆成多个会话后再分别打包。
 
+## 导入后的模型路由
+
+迁移包不带凭据，但会话日志里记着**旧机器的模型路由**（例如 `deepseek-official`）。新机器上这条路由可能没有可用的 Key：会话能打开、历史能看，一发消息就报鉴权失败，或者被包成 `DeepSeek Messages transport failed`（长会话尤其容易，因为 401 发生在客户端还在上传请求体的时候）。
+
+所以导入时插件会在会话日志尾部补一条 `model/selection` 事件，把模型选择落到**本机默认模型**上（取宿主 `agentDefaultModel` 的当前值）。新建、追加、分叉（以及分叉失败时的普通副本）导入都会在最后落到本机路由；已经指向本机同一路由的会话不会被改动。补的是日志事件，历史消息本身不改。
+
+- **默认行为**：只要旧路由与本机默认不同就切，**即使旧 provider 在本机也配置了 Key**。这是有意为之：迁移只搬数据不搬凭据，无法可靠判断旧路由在本机是否可用，统一跟随本机默认最可预期。想保留原路由：插件配置里设 `modelRoute: keep`（此时完全不改）。
+- **提示出现时机**：模型选择在导入后立即对模型选择器和下一条请求生效；历史里的「model changed」提示不是导入瞬间写入的，而是**下一次发送消息**时 DSH 比较上一条 `request/header` 后生成。
+- 宿主没有 `agentDefaultModel` 服务，或它没有默认值时，插件不猜模型，保持日志原样。
+- 修已经导入过的会话（老版本插件导入的）：完全退出 DSH 后运行
+
+  ```bash
+  # 先预览，不改文件
+  node <插件目录>/tools/fix-session-model-route.mjs --all --dry-run
+  # 桌面端 profile 的默认模型
+  node <插件目录>/tools/fix-session-model-route.mjs --all --profile desktop --dry-run
+  # 只修一条 / 修全部
+  node <插件目录>/tools/fix-session-model-route.mjs --session <会话 id>
+  node <插件目录>/tools/fix-session-model-route.mjs --all
+  ```
+
+  默认路由从 profile 的 `cordis.patch.yml` 里的 `agent-default-model` 读取：用 `--profile desktop`、`--profile web` 或其他 profile 名指定；不指定时会扫描 `~/.dsh/profiles/*` 和根目录的 `cordis.patch.yml`，多个 profile 的默认路由不一致时会提示明确指定，找不到时也会列出检查过的文件。也可以用 `--provider` / `--model` / `--effort` 直接指定。脚本会先备份会话日志、写后校验，改完重启 DSH 生效（会话日志同一时间只允许一个写入者，运行前请确保目标会话没有在跑）。
+
 ## 致谢
 
 这个插件的不少改进来自使用者的反馈，感谢他们：
@@ -133,6 +157,10 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 | [@ChexLant](https://github.com/ChexLant) | 报告长会话裁剪后导入报 `developer/message headerSeq must reference an earlier request/header`（[#5](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/5)），0.10.4 在写盘前清理悬空 `headerSeq`，消息本身保留 |
 | [@Jair0824](https://github.com/Jair0824) | 报告切换工作区位置后所有工作区消失、新建工作区不可用（[#6](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/6)），0.10.5 把工作区登记延后到重启后统一 attach/detach，并附带注册表修复工具 |
 | [@ChexLant](https://github.com/ChexLant) | 报告两台机器来回导入会不断产生打不开的「（分叉）」会话（[#7](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/7)），0.10.5 修正比较口径、稳定占位头并重映射分叉标题引用 |
+| [@xinink](https://github.com/xinink) | 报告导入带旧 compaction 记录的超长会话时，裁剪丢掉系统提示词与标题，占位头又用了 DSH 拒绝的 source（[#9](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/9)），0.10.7 裁剪前保留真实提示词/标题，占位头改用合法 `system-prompt` source |
+| [@xinink](https://github.com/xinink) | 报告旧版迁移包中的 `system-prompt-placeholder` 会被原样复制进新会话，DSH 0.3 判为不可读（[#10](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/10)），0.10.7 在所有导入读取路径统一归一化为合法 `system-prompt` source |
+| [@xinink](https://github.com/xinink) | 报告超过 65,535 个条目时迁移包无法导入、导出失败（[#12](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/12)），0.10.7 增加 ZIP64 读写并改为流式解包 |
+| [@QwQZZZZZ](https://github.com/QwQZZZZZ) | 提出模型路由适配并贡献 PR [#8](https://github.com/lij0000-arch/dsh-workspace-migrate/pull/8)（[#11](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/11)），0.10.7 导入的会话默认落到本机默认模型，并附带修复工具 |
 | 一位用户 | 报告导出含有超大文件的项目时失败（ZIP 4 GiB 上限），0.10.2 增加超限文件清单、包外存放与导入自动还原 |
 
 > 报告缺陷或提出建议被采纳后，会记在这里，同时写进对应版本的 Release 说明。
@@ -152,8 +180,10 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 - `tools/fix-workspace-sessions.mjs`：离线修复脚本（DSH 关闭后运行），把「日志头已指向工作区路径、但登记表里没挂上」的会话补登记；顺带修复首帧多行等旧日志格式问题
 - `tools/fix-session-dirnames.mjs`：离线修复脚本（DSH 关闭后运行），按 `header.cwd` 重新计算会话目录名，修正 0.10.2 及更早版本在 `/` 路径上写出的多余前导 `-`
 - `tools/fix-workspace-registry.mjs`：离线修复脚本（DSH 关闭后运行），修正工作区登记表的重复归属、归档冲突、缺前缀与顺序/表不一致，先备份再原子写回
+- `tools/fix-session-model-route.mjs`：离线修复脚本（DSH 关闭后运行），给旧版本导入的会话追加本机默认模型的 `model/selection`，支持 `--dry-run`、备份、校验和 `--profile`
+- `test/`：随仓库的测试脚本，供用户和开发者运行；设置 `DSH_REPO=<DeepSeek Harness 仓库>` 时部分测试会额外用真实会话后端验证读取。测试不随 npm 包发布。只提交测试脚本本身：`coverage/`、`*.log`、`node_modules/`、`__pycache__/` 等测试产物和缓存不入库；含真实凭据或用户数据的 fixtures 必须先脱敏或替换为假数据
 
-仓库只包含运行需要的文件。开发用的自检脚本（路由、客户端渲染、跨系统端到端、兼容模式等）不随包发布，也不在仓库里，因此这里不列具体命令。
+仓库包含运行需要的文件和 `test/` 下的测试脚本；完整的发布前自检由维护者运行。
 ## License
 
 MIT

@@ -1,4 +1,9 @@
 node_modules/
+__pycache__/
+.pytest_cache/
+coverage/
+*.log
+*.py[cod]
 dist/
 *.tgz
 .DS_Store
