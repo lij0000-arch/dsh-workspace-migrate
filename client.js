@@ -123,6 +123,10 @@ window.__ModuleLoader__.load({
       startExport: '开始导出',
       exportRunning: '正在导出…',
       exportDone: '导出完成',
+      largeFilesTitle: '有 {n} 个文件超过单包上限（4 GiB），没有打进迁移包',
+      largeFilesHint: '把下面这些文件按同样的相对路径放到 {dir} 里，导入时会自动还原；不补也不影响其它文件。',
+      largeFilesMissing: '以下 {n} 个超限文件没有找到，导入后项目里会缺这些文件',
+      largeFilesRestored: '已从包外补回 {n} 个超限文件',
       exportFailed: '导出失败',
       bundlePath: '迁移包路径',
         batchTitle: '批量导入（多选）',
@@ -327,6 +331,10 @@ window.__ModuleLoader__.load({
       startExport: 'Start export',
       exportRunning: 'Exporting…',
       exportDone: 'Export finished',
+      largeFilesTitle: '{n} file(s) exceed the single-bundle limit (4 GiB) and were left out',
+      largeFilesHint: 'Put them under {dir} with the same relative paths; import restores them automatically. Leaving them out only affects those files.',
+      largeFilesMissing: '{n} oversized file(s) were not found - the project will be missing them',
+      largeFilesRestored: 'Restored {n} oversized file(s) from outside the bundle',
       exportFailed: 'Export failed',
       bundlePath: 'Bundle path',
         batchTitle: 'Batch import (multi-select)',
@@ -641,6 +649,25 @@ window.__ModuleLoader__.load({
                 ...result.warnings.map((text, index) => h('div', { key: index, style: C.warn }, `• ${text}`)),
               )
             : null,
+          (result.largeFiles || []).length > 0
+            ? h(
+                'div',
+                { style: { ...C.card, display: 'flex', flexDirection: 'column', gap: 6 } },
+                h('div', { style: C.warn }, t('largeFilesTitle').replace('{n}', String(result.largeFiles.length))),
+                h(
+                  'div',
+                  { style: C.hint },
+                  t('largeFilesHint').replace('{dir}', (result.largeFilesDirs && result.largeFilesDirs.length ? result.largeFilesDirs : [result.largeFilesDir]).filter(Boolean).join('、')),
+                ),
+                ...result.largeFiles.slice(0, 30).map((entry, index) =>
+                  h(
+                    'div',
+                    { key: index, style: C.mono, title: entry.relative },
+                    `· ${entry.kind === 'attachment' ? 'attachments/' : `files/${entry.folder}/`}${entry.relative}  (${fmtBytes(entry.size)})`,
+                  ),
+                ),
+              )
+            : null,
         )
       }
       return h(
@@ -699,6 +726,24 @@ window.__ModuleLoader__.load({
         (result.unattached || []).length > 0 ? h('div', { style: C.warn }, `${t('unattachedSessions')}: ${result.unattached.length}`) : null,
         result.missingAttachments > 0
           ? h('div', { style: C.warn }, `${t('missingAttachments')}: ${result.missingAttachments}`)
+          : null,
+        result.largeFilesRestored > 0
+          ? h('div', { style: C.ok }, t('largeFilesRestored').replace('{n}', String(result.largeFilesRestored)))
+          : null,
+        (result.largeFilesMissing || []).length > 0
+          ? h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+              h('div', { style: C.warn }, t('largeFilesMissing').replace('{n}', String(result.largeFilesMissing.length))),
+              ...result.largeFilesMissing.slice(0, 20).map((entry, index) =>
+                h(
+                  'div',
+                  { key: index, style: C.mono, title: entry.expected || '' },
+                  `· ${entry.kind === 'attachment' ? 'attachments/' : `files/${entry.folder}/`}${entry.relative}  →  ${entry.expected || ''}`,
+                ),
+              ),
+              result.largeFilesDir ? h('div', { style: C.hint }, `补文件目录：${result.largeFilesDir}`) : null,
+            )
           : null,
         result.ungrouped > 0 ? h('div', { style: C.warn }, `${t('ungrouped')}: ${result.ungrouped}`) : null,
         result.warnings.length > 0

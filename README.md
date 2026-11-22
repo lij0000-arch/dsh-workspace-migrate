@@ -44,6 +44,8 @@ dsh plugin --profile desktop add dsh-workspace-migrate
 
 导入完成后**完全退出 DSH 再打开**（含托盘），侧栏和缓存才会完全刷新。
 
+单包上限 4 GiB：.dshmig 是 ZIP，单个文件（以及整包累计）不能超过 4 GiB。导出遇到超限文件会自动跳过，并在包旁边生成 <包名>.large/ 目录和 large-files.json，列出哪些文件没进包、应放到哪个相对路径；把这些文件按路径放进 .large/ 目录即可，导入时会自动还原，不补也不影响其它文件。
+
 ## 几种常见情况
 
 **旧电脑还在用，想同步最新进展。**
@@ -79,6 +81,7 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 - 子代理会话不带（它们在 DSH 里本来就不显示）
 - 跨系统的自动化测试覆盖了路径改写、分隔符转换、Windows 非法文件名清洗，但真机只有 Windows 验证过；迁到 Mac/Linux 建议先小批量试
 - 体检的准确性依赖【导入到】目录：留空时路径比对只能用启发式，带空格的旧路径可能被判成「两边都有新增」
+- 单包上限 4 GiB（ZIP32 限制）：更大的文件不会进包，导出会在包旁生成 <包名>.large/ 并列出应放的相对路径，按提示放进去即可，导入时自动还原
 
 ## 会话路径（本机功能）
 
@@ -123,6 +126,7 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 |---|---|
 | [@xinink](https://github.com/xinink) | 报告 Web 引导阶段插件加载失败（[#2](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/2)），定位到 `inject` 未声明的 `uiWorkspace` 读取，已在 0.8.3 修复 |
 | [@ChexLant](https://github.com/ChexLant) | 报告展开 fork 会话后导入不可读（[#3](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/3)），定位到 unseeded 会话残留 `inherited` end-seed 标记，已在 0.10.0 修复 |
+| 一位用户 | 报告导出含有超大文件的项目时失败（ZIP 4 GiB 上限），0.10.2 增加超限文件清单、包外存放与导入自动还原 |
 
 > 报告缺陷或提出建议被采纳后，会记在这里，同时写进对应版本的 Release 说明。
 

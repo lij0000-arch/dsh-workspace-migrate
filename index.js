@@ -28,6 +28,19 @@ export function apply(ctx, config = {}) {
     (Array.isArray(config.excludeDirs) && config.excludeDirs.length ? config.excludeDirs : DEFAULT_EXCLUDES)
       .map((entry) => String(entry).toLowerCase()),
   )
+  // ZIP 的 32 位字段上限是 4 GiB - 1。超过这个体积的文件不能进包，否则写 ZIP 头时
+  // 会直接抛 "value is out of range"。导出时把它们挑出来，让用户手工放到包旁边，
+  // 导入时再自动认领回来（见 large-files.json）。
+  const MAX_ZIP_BYTES = 0xffffffff
+  const maxFileBytes =
+    Number.isFinite(Number(config.maxFileBytes)) && Number(config.maxFileBytes) > 0
+      ? Math.min(Number(config.maxFileBytes), MAX_ZIP_BYTES)
+      : MAX_ZIP_BYTES
+  const maxBundleBytes =
+    Number.isFinite(Number(config.maxBundleBytes)) && Number(config.maxBundleBytes) > 0
+      ? Math.min(Number(config.maxBundleBytes), MAX_ZIP_BYTES)
+      : MAX_ZIP_BYTES
+  const LARGE_FILES_NAME = 'large-files.json'
   const tasks = new Map()
   // Rollback may only remove what THIS process created, so a stray or forged
   // request can never delete an unrelated session or project registration.
@@ -1366,6 +1379,11 @@ export function apply(ctx, config = {}) {
         bytesCopied: results.reduce((sum, entry) => sum + entry.bytesCopied, 0),
         rewritten: 0,
         illegalNames: results.reduce((sum, entry) => sum + (entry.illegalNames ?? 0), 0),
+        largeFiles: results.flatMap((entry) =>
+          (entry.largeFiles ?? []).map((item) => ({ ...item, dir: entry.largeFilesDir })),
+        ),
+        largeFilesBytes: results.reduce((sum, entry) => sum + (entry.largeFilesBytes ?? 0), 0),
+        largeFilesDirs: results.map((entry) => entry.largeFilesDir).filter(Boolean),
       }
     }
 
@@ -1603,6 +1621,38 @@ export function apply(ctx, config = {}) {
     const fileWarnings = []
     const outKey = normalKey(dir)
     const filesState = {}
+    // 超过 4 GiB（或会让整包超过上限）的文件不进 ZIP：记进 large-files.json，
+    // 让用户在迁移包旁边按同样的相对路径放好，导入时自动还原。
+    const largeFiles = []
+    let largeFilesBytes = 0
+    let filesSkippedLarge = 0
+    let archiveUsedBytes = bytes
+    try {
+      archiveUsedBytes += await dirSize(join(dir, 'files'))
+    } catch {
+      /* 新包还没有 files 目录 */
+    }
+    try {
+      archiveUsedBytes += await dirSize(join(dir, 'attachments'))
+    } catch {
+      /* 新包还没有 attachments 目录 */
+    }
+    const BUNDLE_RESERVE_BYTES = Math.min(8 * 1024 * 1024, Math.floor(maxBundleBytes / 10))
+    const tooLarge = (size) => size > maxFileBytes || size > MAX_ZIP_BYTES
+    const bundleFull = (size) => archiveUsedBytes + size > maxBundleBytes - BUNDLE_RESERVE_BYTES
+    const recordLarge = (workspaceId, workspaceTitle, folder, relative, size, kind, reason) => {
+      largeFiles.push({
+        workspaceId: String(workspaceId),
+        workspaceTitle: workspaceTitle ?? null,
+        folder: folder ?? null,
+        relative,
+        size,
+        kind,
+        reason,
+      })
+      largeFilesBytes += size
+      filesSkippedLarge += 1
+    }
     const targetStyleIsWindows = styleOfPlatform(targetPlatform) === 'win'
     let illegalNames = 0
     const illegalSamples = []
@@ -1636,16 +1686,31 @@ export function apply(ctx, config = {}) {
       if (updating) {
         const previousFiles = previousState.files?.[workspace.id] ?? {}
         for (const [relative, info] of current) {
+          const size = info[0]
           const before = previousFiles[relative]
-          if (before && before[0] === info[0] && before[1] === info[1] && (await pathExists(join(dest, relative)))) {
+          const present = before && before[0] === size && before[1] === info[1] && (await pathExists(join(dest, relative)))
+          if (present) {
             filesUnchanged += 1
+            continue
+          }
+          if (tooLarge(size) || bundleFull(size)) {
+            recordLarge(
+              workspace.id,
+              workspace.title,
+              folders.get(String(workspace.id)) ?? safeName(workspace.id),
+              relative,
+              size,
+              'file',
+              tooLarge(size) ? 'too-large' : 'bundle-full',
+            )
             continue
           }
           const target = join(dest, relative)
           await fsp.mkdir(dirname(target), { recursive: true })
           await fsp.copyFile(join(source, relative), target)
+          archiveUsedBytes += size
           filesCopied += 1
-          bytesCopied += info[0]
+          bytesCopied += size
         }
         for (const relative of Object.keys(previousFiles)) {
           if (current.has(relative)) continue
@@ -1653,18 +1718,36 @@ export function apply(ctx, config = {}) {
           filesRemoved += 1
         }
       } else {
-        await fsp.cp(source, dest, {
-          recursive: true,
-          force: true,
-          filter: (entry) => {
-            if (normalKey(entry) === normalKey(source)) return true
-            return !excludes.has(basename(entry).toLowerCase())
-          },
-        })
-        filesCopied += current.size
-        for (const info of current.values()) bytesCopied += info[0]
+        // 逐文件复制（不再用 fsp.cp 整树复制），这样才有机会在超限文件进入 ZIP
+        // 之前把它挑出来，记进 large-files.json。
+        for (const [relative, info] of current) {
+          const size = info[0]
+          if (tooLarge(size) || bundleFull(size)) {
+            recordLarge(
+              workspace.id,
+              workspace.title,
+              folders.get(String(workspace.id)) ?? safeName(workspace.id),
+              relative,
+              size,
+              'file',
+              tooLarge(size) ? 'too-large' : 'bundle-full',
+            )
+            continue
+          }
+          const target = join(dest, relative)
+          await fsp.mkdir(dirname(target), { recursive: true })
+          await fsp.copyFile(join(source, relative), target)
+          archiveUsedBytes += size
+          filesCopied += 1
+          bytesCopied += size
+        }
       }
-      filesState[workspace.id] = Object.fromEntries(current)
+      const skippedHere = new Set(
+        largeFiles
+          .filter((entry) => entry.kind === 'file' && String(entry.workspaceId) === String(workspace.id))
+          .map((entry) => entry.relative),
+      )
+      filesState[workspace.id] = Object.fromEntries([...current].filter(([relative]) => !skippedHere.has(relative)))
       task.done += 1
       task.message = updating
         ? `增量更新：${workspace.title}（变更 ${filesCopied}，未变 ${filesUnchanged}）`
@@ -1708,9 +1791,20 @@ export function apply(ctx, config = {}) {
         for (const rel of wanted) {
           const source = join(attachmentsRoot, rel)
           const target = join(dir, 'attachments', rel)
+          let size = 0
+          try {
+            size = (await fsp.stat(source)).size
+          } catch {
+            continue
+          }
+          if (tooLarge(size) || bundleFull(size)) {
+            recordLarge('', '附件', null, rel, size, 'attachment', tooLarge(size) ? 'too-large' : 'bundle-full')
+            continue
+          }
           try {
             await fsp.mkdir(dirname(target), { recursive: true })
             await fsp.copyFile(source, target)
+            archiveUsedBytes += size
             attachmentsCopied += 1
           } catch {
             /* a ref the host cannot resolve is reported by the pre-import check */
@@ -1725,6 +1819,18 @@ export function apply(ctx, config = {}) {
     }
 
     const filesBytes = await dirSize(join(dir, 'files'))
+    // 超限文件清单（也随包放一份，导入端读它来认领用户手工补的文件）。
+    const largeFilesDoc = largeFiles.length
+      ? {
+          version: 1,
+          createdAt: new Date().toISOString(),
+          limits: { fileBytes: maxFileBytes, bundleBytes: maxBundleBytes },
+          files: largeFiles,
+        }
+      : null
+    if (largeFilesDoc) {
+      await fsp.writeFile(join(dir, LARGE_FILES_NAME), JSON.stringify(largeFilesDoc, null, 2))
+    }
     // Ship this plugin itself so the target machine can install it without a
     // separate copy; the bundle is useless there without the same plugin.
     // Ship only the published files. Copying the whole plugin directory used to
@@ -1836,6 +1942,33 @@ export function apply(ctx, config = {}) {
     }
 
     await rememberBundle(finalPath)
+    // 超限文件放在包旁边的 <包名>.large/ 目录，按包内同样的相对路径存放；
+    // 导入端会自动识别并还原，用户不需要手工核对目标目录结构。
+    let largeFilesDir = null
+    if (largeFilesDoc) {
+      largeFilesDir = `${finalPath}.large`
+      try {
+        await fsp.mkdir(largeFilesDir, { recursive: true })
+        await fsp.writeFile(join(largeFilesDir, LARGE_FILES_NAME), JSON.stringify(largeFilesDoc, null, 2))
+        const lines = [
+          '这些文件太大（或整包超出 4 GiB 上限），没有打进迁移包。',
+          '把每个文件按下面列出的相对路径放进本目录，导入时会自动还原：',
+          '',
+        ]
+        for (const entry of largeFiles) {
+          const relative = entry.kind === 'attachment' ? `attachments/${entry.relative}` : `files/${entry.folder}/${entry.relative}`
+          lines.push(`- ${relative}  （${(entry.size / (1024 * 1024 * 1024)).toFixed(2)} GiB）`)
+          try {
+            await fsp.mkdir(dirname(join(largeFilesDir, ...relative.split('/'))), { recursive: true })
+          } catch {
+            /* 目录结构只是方便用户放置 */
+          }
+        }
+        await fsp.writeFile(join(largeFilesDir, '请把文件放到对应路径.txt'), `${lines.join('\r\n')}\r\n`)
+      } catch {
+        largeFilesDir = null
+      }
+    }
     return {
       path: finalPath,
       file: Boolean(archiveInfo),
@@ -1858,6 +1991,10 @@ export function apply(ctx, config = {}) {
       filesUnchanged,
       filesRemoved,
       bytesCopied,
+      largeFiles,
+      largeFilesBytes,
+      largeFilesDir,
+      largeFilesLimit: { fileBytes: maxFileBytes, bundleBytes: maxBundleBytes },
       warnings: fileWarnings,
     }
   }
@@ -3521,6 +3658,65 @@ async function loadSessionDocument(view, meta) {
           report.warnings.push(`复制项目文件失败：${entry.target}（${error instanceof Error ? error.message : String(error)}）`)
         }
       }
+    }
+
+    // 导出时被挑出来的超限文件（large-files.json）由用户放在 <包名>.large/ 下，
+    // 这里按包内同样的相对路径认领回来；找不到就报告缺哪些文件。
+    let largeFilesInfo = null
+    try {
+      const raw = await view.read(LARGE_FILES_NAME)
+      if (raw) largeFilesInfo = JSON.parse(raw.toString('utf8'))
+    } catch {
+      /* 旧包没有这份清单 */
+    }
+    if (largeFilesInfo && Array.isArray(largeFilesInfo.files) && largeFilesInfo.files.length > 0) {
+      const companion = `${dir}.large`
+      const targetByFolder = new Map()
+      for (const entry of targets) {
+        if (!entry || !entry.source) continue
+        const folder = entry.source.folder ? String(entry.source.folder) : safeName(entry.source.id)
+        targetByFolder.set(folder, entry.target)
+      }
+      const restored = []
+      const missing = []
+      for (const entry of largeFilesInfo.files) {
+        const relInside =
+          entry.kind === 'attachment' ? `attachments/${entry.relative}` : `files/${entry.folder}/${entry.relative}`
+        const sourcePath = join(companion, ...relInside.split('/'))
+        let from = (await pathExists(sourcePath)) ? sourcePath : null
+        if (!from && entry.kind === 'file' && !looksLikeBundleFile(dir)) {
+          const inFolder = join(dir, ...relInside.split('/'))
+          if (await pathExists(inFolder)) from = inFolder
+        }
+        if (entry.kind === 'file' && !options.includeFiles) {
+          missing.push({ ...entry, expected: sourcePath, reason: '本次导入未勾选项目文件' })
+          continue
+        }
+        let destination = null
+        if (entry.kind === 'attachment') {
+          destination = join(dshHome(), 'attachments', ...String(entry.relative ?? '').split('/'))
+        } else {
+          const root = targetByFolder.get(String(entry.folder))
+          if (root) destination = join(root, ...String(entry.relative ?? '').split('/'))
+        }
+        if (!from || !destination) {
+          missing.push({ ...entry, expected: sourcePath })
+          continue
+        }
+        try {
+          await fsp.mkdir(dirname(destination), { recursive: true })
+          if (!(await pathExists(destination)) || options.overwriteFiles) {
+            await fsp.copyFile(from, destination)
+          }
+          restored.push({ ...entry, path: destination })
+        } catch (error) {
+          missing.push({ ...entry, expected: sourcePath, reason: error instanceof Error ? error.message : String(error) })
+        }
+      }
+      report.largeFilesRestored = restored.length
+      report.largeFilesRestoredPaths = restored.slice(0, 50).map((entry) => entry.path)
+      report.largeFilesMissing = missing
+      report.largeFilesDir = companion
     }
 
     if (options.includeAttachments && (await view.has('attachments'))) {
