@@ -99,6 +99,30 @@ export function apply(ctx, config = {}) {
     return process.platform === 'win32' || process.platform === 'darwin' ? text.toLowerCase() : text
   }
 
+  /** Normalized, resolved path suitable for containment checks. */
+  function pathKeyForCompare(value) {
+    const normalized = normalKey(resolve(String(value ?? '')))
+    return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized
+  }
+
+  /** True when child equals parent or is inside it; works for Windows drive roots too. */
+  function isSameOrInsidePath(child, parent) {
+    const childKey = pathKeyForCompare(child)
+    const parentKey = pathKeyForCompare(parent)
+    if (childKey === parentKey) return true
+    if (parentKey === '/') return childKey.startsWith('/')
+    return childKey.startsWith(`${parentKey}/`)
+  }
+
+  /** Resolve symlinks/junctions when the path exists; fall back to lexical resolve. */
+  async function realPathForCompare(value) {
+    try {
+      return await fsp.realpath(String(value ?? ''))
+    } catch {
+      return resolve(String(value ?? ''))
+    }
+  }
+
   /** Path style of an OS name: Windows uses backslashes, everything else slashes. */
   function styleOfPlatform(name) {
     return name === 'win32' ? 'win' : 'posix'
@@ -5138,6 +5162,15 @@ async function loadSessionDocument(view, meta) {
   }
   /** 复制目录树（用于「换个路径」时把项目文件一起带过去）。 */
   async function copyTree(from, to) {
+    const fromReal = await realPathForCompare(from)
+    const toReal = await realPathForCompare(to)
+    if (isSameOrInsidePath(toReal, fromReal)) {
+      throw new Error('递归复制被拒绝：目标目录不能位于源目录内部')
+    }
+    if (isSameOrInsidePath(fromReal, toReal)) {
+      throw new Error('递归复制被拒绝：源目录不能位于目标目录内部')
+    }
+    const targetKeys = new Set([pathKeyForCompare(to), pathKeyForCompare(toReal)])
     const stats = { files: 0, bytes: 0 }
     const walk = async (source, target) => {
       await fsp.mkdir(target, { recursive: true })
@@ -5151,6 +5184,16 @@ async function loadSessionDocument(view, meta) {
         const src = join(source, entry.name)
         const dst = join(target, entry.name)
         if (entry.isDirectory()) {
+          let entryReal = null
+          try {
+            entryReal = await fsp.realpath(src)
+          } catch {
+            entryReal = null
+          }
+          // A symlink/junction inside the source could still point at the target.
+          if (targetKeys.has(pathKeyForCompare(src)) || (entryReal && targetKeys.has(pathKeyForCompare(entryReal)))) {
+            continue
+          }
           await walk(src, dst)
         } else if (entry.isFile()) {
           try {
@@ -5226,6 +5269,7 @@ async function loadSessionDocument(view, meta) {
     const fromCwd = resolve(String(body?.cwd ?? '').trim())
     const newCwdRaw = String(body?.newCwd ?? '').trim()
     const rewritePathRefs = body?.rewritePaths === true
+    const moveFiles = body?.moveFiles === true
     if (!fromCwd) throw new Error('缺少原工作目录')
     if (!newCwdRaw) throw new Error('缺少新路径')
     const newCwd = resolve(newCwdRaw)
@@ -5234,6 +5278,17 @@ async function loadSessionDocument(view, meta) {
     const targets = snapshots.filter((snapshot) => normalKey(snapshot.header.cwd ?? '') === normalKey(fromCwd))
     if (targets.length === 0) throw new Error('这个目录下没有会话')
     if (normalKey(fromCwd) === normalKey(newCwd)) throw new Error('新旧路径相同')
+    if (moveFiles) {
+      // Validate before moving any session log or writing a journal entry: copying
+      // a directory into its own subtree would recursively copy Child into itself.
+      const [sourceReal, targetReal] = await Promise.all([realPathForCompare(fromCwd), realPathForCompare(newCwd)])
+      if (isSameOrInsidePath(targetReal, sourceReal)) {
+        throw new Error('目标目录不能位于源目录内部（复制项目文件会无限递归）')
+      }
+      if (isSameOrInsidePath(sourceReal, targetReal)) {
+        throw new Error('源目录不能位于目标目录内部（不能把项目复制到父目录）')
+      }
+    }
     const liveId = process.env.DSH_SESSION_ID ? String(process.env.DSH_SESSION_ID) : null
     if (liveId && targets.some((snapshot) => String(snapshot.header.id) === liveId)) {
       throw new Error('这个工作区包含当前正在使用的会话，不能整体更换')
@@ -5252,9 +5307,18 @@ async function loadSessionDocument(view, meta) {
     }
     // 可选：把项目文件一起带过去（默认由前端传入）
     let filesCopied = 0
-    if (body?.moveFiles === true) {
-      const copied = await copyTree(fromCwd, newCwd)
-      filesCopied = copied.files
+    if (moveFiles) {
+      try {
+        const copied = await copyTree(fromCwd, newCwd)
+        filesCopied = copied.files
+      } catch (error) {
+        const backups = results.map((one) => one.backupDir).filter(Boolean)
+        throw new Error(
+          `复制项目文件失败：${error instanceof Error ? error.message : String(error)}`
+          + '。会话日志已移动到新路径；'
+          + (backups.length > 0 ? `备份在：${backups.join('、')}` : '未找到 session-path 备份'),
+        )
+      }
     }
     // 工作区登记同样延后到重启：运行中的索引还指向旧路径，现在 attach/delete
     // 失败会被静默吞掉，可能留下重复归属或直接删掉仍有会话的旧工作区

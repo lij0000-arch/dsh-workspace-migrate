@@ -99,6 +99,7 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 - 可选 **同时改写对话里提到的旧路径**：历史消息、工具调用里的旧路径字符串一起替换
 - 自动处理四件事：会话日志首行的 `cwd`、日志目录、投影缓存里的路径、工作区归属
 - 安全约束：不能改当前正在使用的会话；目标目录必须存在且是目录；目标已有同名会话时拒绝覆盖
+- 复制项目文件时，目标目录不能位于源目录内部，源目录也不能位于目标目录内部（否则会递归复制/覆盖原目录）；路径按真实路径（含 symlink/junction）检查
 - 改动前自动备份到 `~/.dsh/trash/session-path-<时间>/`，可逐字节回滚
 - **改完需要完全退出 DSH 再打开**，侧栏与投影才会刷新
 
@@ -166,6 +167,7 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 | [@xinink](https://github.com/xinink) | 报告超过 65,535 个条目时迁移包无法导入、导出失败（[#12](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/12)），0.10.7 增加 ZIP64 读写并改为流式解包 |
 | [@QwQZZZZZ](https://github.com/QwQZZZZZ) | 提出模型路由适配并贡献 PR [#8](https://github.com/lij0000-arch/dsh-workspace-migrate/pull/8)（[#11](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/11)），0.10.7 导入的会话默认落到本机默认模型，并附带修复工具 |
 | [@xinink](https://github.com/xinink) | 报告导入同 ID 且两边分叉的 seeded 会话时，`image/offload` 的 `targets[].seq` 未随 fork 插入事件而偏移（[#13](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/13)），0.10.8 增加事件级 seq 引用更新并补回归测试 |
+| [@GoodgoodNewNew](https://github.com/GoodgoodNewNew) | 报告整体更换工作区时，目标目录位于源目录内部会失控递归复制（[#14](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/14)），0.10.9 在任何修改前做真实路径包含检查，并在 `copyTree` 增加独立防护 |
 | 一位用户 | 报告导出含有超大文件的项目时失败（ZIP 4 GiB 上限），0.10.2 增加超限文件清单、包外存放与导入自动还原 |
 
 > 报告缺陷或提出建议被采纳后，会记在这里，同时写进对应版本的 Release 说明。
