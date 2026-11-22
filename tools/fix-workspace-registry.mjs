@@ -20,6 +20,33 @@ const REGISTRY = path.join(HOME, 'storages', 'workspace.json')
 const SESSIONS = path.join(HOME, 'sessions')
 const TRASH = path.join(HOME, 'trash')
 
+if (process.argv.includes('--help') || process.argv.includes('-h')) {
+  console.log(`用法：node fix-workspace-registry.mjs [--dry] [--help]
+
+修复 DSH 的工作区登记表（workspace.json），必须在 DSH 完全退出后运行。
+
+环境变量：
+  DSH_HOME   DSH 数据目录；默认 Windows: %USERPROFILE%\\.dsh，macOS/Linux: ~/.dsh
+
+选项：
+  --dry      只预览，不写回
+  --help     显示本说明
+
+修复内容：
+  - workspaceIds 与 workspaces 表不一致（缺项 / 多项 / 重复）
+  - 同一个 sessionId 同时登记在多个工作区（保留 cwd 匹配的工作区，否则保留第一个）
+  - 缺少 session- 前缀但真实会话目录存在的引用
+  - 归档集合与活跃工作区冲突
+  - 置顶集合里的重复 / 已归档 / 不存在会话
+
+安全：
+  - 写回前把原 workspace.json 备份到 <DSH_HOME>/trash/workspace-registry-<时间>.json
+  - 先用 --dry 预览；确认后去掉 --dry 再运行
+  - 只打印警告、不会删除缺失的会话引用
+  - 不会自动执行；DSH 已无法启动时必须手动运行本脚本`)
+  process.exit(0)
+}
+
 function norm(value) {
   const resolved = path.resolve(String(value ?? ''))
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved

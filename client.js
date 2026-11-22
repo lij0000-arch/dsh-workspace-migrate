@@ -18,8 +18,9 @@ window.__ModuleLoader__.load({
       pathsRefresh: '刷新',
       pathsRepair: '修复归属',
       pathsFixToolHint: '若重启后侧栏仍看不到会话：完全退出 DSH，然后双击 {path}（把会话补登记到工作区），再打开 DSH。',
-      pathsRepairOffline: '没有可在线补挂的会话。请完全退出 DSH 后双击 storages 下的 dsh-migrate-fix-workspace.bat，再打开 DSH。',
+      pathsRepairOffline: '没有可在线补挂的会话或重复归属。请完全退出 DSH 后运行 storages 下的 dsh-migrate-fix-workspace.bat；若启动时报「同一会话归属两个工作区」或侧栏空白，请运行 dsh-migrate-fix-workspace-registry.mjs（可先加 --dry）修复登记表，再打开 DSH。',
       pathsRepaired: '已把 {n} 个会话重新挂回工作区（重启 DSH 后侧栏才会刷新）',
+      pathsDeduplicated: '已修复 {n} 处重复归属（重启 DSH 后侧栏才会刷新）',
       pathsLoading: '加载中…',
       pathsEmpty: '没有匹配的会话',
       pathsUntitled: '（无标题）',
@@ -226,10 +227,11 @@ window.__ModuleLoader__.load({
       pathsCollapseHint: 'Click to expand or collapse this workspace',
       pathsMoveFiles: 'Also copy project files to the new path',
       pathsFixToolHint: 'If the sidebar still misses Sessions after a restart: quit DSH completely, double-click {path} to register them, then reopen DSH.',
-      pathsRepairOffline: 'Nothing could be reattached live. Quit DSH, run dsh-migrate-fix-workspace.bat from the storages folder, then reopen DSH.',
+      pathsRepairOffline: 'Nothing could be reattached or deduplicated live. Quit DSH and run dsh-migrate-fix-workspace.bat from the storages folder; if DSH reports a session owned by two workspaces or the sidebar is empty, run dsh-migrate-fix-workspace-registry.mjs (try --dry first), then reopen DSH.',
       pathsMoveFilesHint: 'Copies files under this directory to the new path (the original directory is kept).',
       pathsRepair: 'Repair',
       pathsRepaired: 'Reattached {n} Sessions to their workspaces (restart DSH for the sidebar to refresh)',
+      pathsDeduplicated: 'Fixed {n} duplicate workspace membership(s) (restart DSH for the sidebar to refresh)',
       pathsFilesCopied: ' ({n} files copied)',
       pathsRefresh: 'Refresh',
       pathsLoading: 'Loading…',
@@ -2155,7 +2157,11 @@ window.__ModuleLoader__.load({
         try {
           const result = await pathsApi.post('/reconcile', {})
           const attachedCount = result.attached || 0
-          setNotice(attachedCount > 0 ? t('pathsRepaired').replace('{n}', String(attachedCount)) : t('pathsRepairOffline'))
+          const deduplicatedCount = result.duplicatesRepaired || 0
+          const messages = []
+          if (attachedCount > 0) messages.push(t('pathsRepaired').replace('{n}', String(attachedCount)))
+          if (deduplicatedCount > 0) messages.push(t('pathsDeduplicated').replace('{n}', String(deduplicatedCount)))
+          setNotice(messages.length > 0 ? messages.join(' · ') : t('pathsRepairOffline'))
           await load()
         } catch (cause) {
           setError(cause instanceof Error ? cause.message : String(cause))
@@ -2418,5 +2424,4 @@ window.__ModuleLoader__.load({
     }
   },
 })
-
 

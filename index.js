@@ -2683,6 +2683,43 @@ async function loadSessionDocument(view, meta) {
     if (typeof value === 'number' && key !== null && SEQ_REF_KEYS.has(key) && value >= threshold) return value + delta
     return value
   }
+
+  /**
+   * Shift every seq reference carried by one event after its `seq` moved.
+   * Besides the generic whitelist this knows event-specific references whose
+   * key is not distinctive (e.g. `image/offload.data.targets[].seq`), plus the
+   * top-level `sourceEventSeqs` and `surfaceOp` replacement range.
+   */
+  function shiftEventSeqRefs(event, threshold, delta = 1) {
+    if (!event || typeof event !== 'object' || delta === 0) return event
+    const shift = (value) => (
+      typeof value === 'number' && Number.isFinite(value) && value >= threshold ? value + delta : value
+    )
+    if (event.data && typeof event.data === 'object') {
+      event.data = shiftSeqRefs(event.data, threshold, delta)
+      if (event.type === 'image/offload' && Array.isArray(event.data.targets)) {
+        event.data = {
+          ...event.data,
+          targets: event.data.targets.map((target) => {
+            if (!target || typeof target !== 'object' || typeof target.seq !== 'number') return target
+            const seq = shift(target.seq)
+            return seq === target.seq ? target : { ...target, seq }
+          }),
+        }
+      }
+    }
+    if (Array.isArray(event.sourceEventSeqs)) {
+      event.sourceEventSeqs = [...new Set(event.sourceEventSeqs.map(shift))]
+    }
+    if (event.surfaceOp && typeof event.surfaceOp === 'object' && event.surfaceOp.op === 'replace') {
+      event.surfaceOp = {
+        ...event.surfaceOp,
+        ...(typeof event.surfaceOp.startSeq === 'number' ? { startSeq: shift(event.surfaceOp.startSeq) } : {}),
+        ...(typeof event.surfaceOp.endSeq === 'number' ? { endSeq: shift(event.surfaceOp.endSeq) } : {}),
+      }
+    }
+    return event
+  }
   /**
    * Make a merged event list legal for the host: the store requires
    * `events[i].seq === i`, so dropping internal markers means renumbering every
@@ -2710,14 +2747,7 @@ async function loadSessionDocument(view, meta) {
       kept.push({ ...event, seq: kept.length })
     }
     const oldSeqs = [...mapping.keys()].sort((a, b) => a - b)
-    const remap = (value, key = null) => {
-      if (Array.isArray(value)) return value.map((item) => remap(item, key))
-      if (value && typeof value === 'object') {
-        const out = {}
-        for (const [childKey, child] of Object.entries(value)) out[childKey] = remap(child, childKey)
-        return out
-      }
-      if (typeof value !== 'number' || key === null || !SEQ_REF_KEYS.has(key)) return value
+    const mapSeq = (value) => {
       if (mapping.has(value)) return mapping.get(value)
       // A `throughSeq` may point at a dropped marker: use the nearest kept seq.
       let low = 0
@@ -2732,8 +2762,30 @@ async function loadSessionDocument(view, meta) {
       }
       return best === null ? 0 : mapping.get(best)
     }
+    const remap = (value, key = null) => {
+      if (Array.isArray(value)) return value.map((item) => remap(item, key))
+      if (value && typeof value === 'object') {
+        const out = {}
+        for (const [childKey, child] of Object.entries(value)) out[childKey] = remap(child, childKey)
+        return out
+      }
+      if (typeof value !== 'number' || key === null || !SEQ_REF_KEYS.has(key)) return value
+      return mapSeq(value)
+    }
     for (const event of kept) {
-      if (event.data && typeof event.data === 'object') event.data = remap(event.data)
+      if (event.data && typeof event.data === 'object') {
+        event.data = remap(event.data)
+        if (event.type === 'image/offload' && Array.isArray(event.data.targets)) {
+          event.data = {
+            ...event.data,
+            targets: event.data.targets.map((target) => (
+              target && typeof target === 'object' && typeof target.seq === 'number'
+                ? { ...target, seq: mapSeq(target.seq) }
+                : target
+            )),
+          }
+        }
+      }
       // `sourceEventSeqs` sits on the event itself, not inside `data`; the host
       // requires it to hold unique seqs earlier than the event.
       if (Array.isArray(event.sourceEventSeqs)) {
@@ -2741,6 +2793,13 @@ async function loadSessionDocument(view, meta) {
           .map((value) => remap(value, 'sourceEventSeqs'))
           .filter((value) => Number.isFinite(value) && value < event.seq)
         event.sourceEventSeqs = [...new Set(moved)]
+      }
+      if (event.surfaceOp && typeof event.surfaceOp === 'object' && event.surfaceOp.op === 'replace') {
+        event.surfaceOp = {
+          ...event.surfaceOp,
+          ...(typeof event.surfaceOp.startSeq === 'number' ? { startSeq: mapSeq(event.surfaceOp.startSeq) } : {}),
+          ...(typeof event.surfaceOp.endSeq === 'number' ? { endSeq: mapSeq(event.surfaceOp.endSeq) } : {}),
+        }
       }
     }
     return kept
@@ -3580,12 +3639,9 @@ async function loadSessionDocument(view, meta) {
                 // so the continued history points at this machine, not the other one.
                 for (const event of tail) {
                   if (Number.isFinite(event.seq)) event.seq += delta
-                  if (delta !== 0 && event.data && typeof event.data === 'object') {
-                    event.data = shiftSeqRefs(event.data, 0, delta)
-                  }
-                  if (delta !== 0 && Array.isArray(event.sourceEventSeqs)) {
-                    event.sourceEventSeqs = event.sourceEventSeqs.map((value) => value + delta)
-                  }
+                  // Only tail events moved; references into the unchanged local
+                  // prefix (seq < start) must keep their values.
+                  if (delta !== 0) shiftEventSeqRefs(event, start, delta)
                   if (options.rewritePaths !== false) {
                     if (event.data && typeof event.data === 'object') {
                       const stats = { count: 0 }
@@ -3649,6 +3705,15 @@ async function loadSessionDocument(view, meta) {
             if (sourceId !== forkId) {
               tailEvents = JSON.parse(JSON.stringify(tailEvents).split(sourceId).join(forkId))
             }
+            // A seeded bundle can already carry its own `end-seed { inherited: true }`.
+            // Copying it into this fork would create a second tagged cut and change
+            // the inherited boundary; only the marker we insert at `prefix` should
+            // be tagged. Keep the event as an ordinary lifecycle marker.
+            const strippedTail = stripInheritedSeedMarkers(tailEvents)
+            tailEvents = strippedTail.events
+            if (strippedTail.stripped > 0) {
+              report.inheritedMarkersStripped = (report.inheritedMarkersStripped ?? 0) + strippedTail.stripped
+            }
             // Give the branch a title; DSH puts its title event right after the
             // fork marker, and an unnamed child is hard to pick out in the list.
             const packTitle = sessionTitle(packDocument) || sessionTitle(local)
@@ -3664,7 +3729,7 @@ async function loadSessionDocument(view, meta) {
             const tail = tailEvents.map((event, index) => {
               const clone = event
               clone.seq = prefix + delta + index
-              if (clone.data !== undefined) clone.data = shiftSeqRefs(clone.data, prefix, delta)
+              shiftEventSeqRefs(clone, prefix, delta)
               return clone
             })
             if (titleEvent) {
@@ -4797,6 +4862,89 @@ async function loadSessionDocument(view, meta) {
   }
 
   /**
+   * Read the durable registry records. The public `WorkspaceEntity.sessionIds`
+   * is a cwd-filtered view, so a stale membership can be invisible there while
+   * still being present in `workspace.json` (issue: duplicate ownership after a
+   * single-session path move).
+   */
+  async function readDurableWorkspaceRegistry() {
+    try {
+      const parsed = JSON.parse(await fsp.readFile(join(dshHome(), 'storages', 'workspace.json'), 'utf8'))
+      const records = parsed && parsed.tables && parsed.tables.workspaces
+      if (!records || typeof records !== 'object') return null
+      const order = parsed.global && Array.isArray(parsed.global.workspaceIds)
+        ? parsed.global.workspaceIds.map(String)
+        : Object.keys(records)
+      return { records, order }
+    } catch {
+      return null
+    }
+  }
+
+  async function duplicateWorkspaceMemberships() {
+    const durable = await readDurableWorkspaceRegistry()
+    if (!durable) return []
+    const memberships = new Map()
+    for (const [workspaceId, record] of Object.entries(durable.records)) {
+      const ids = record && Array.isArray(record.sessionIds) ? record.sessionIds : []
+      for (const value of ids) {
+        const id = String(value)
+        if (!memberships.has(id)) memberships.set(id, new Set())
+        memberships.get(id).add(String(workspaceId))
+      }
+    }
+    const orderIndex = new Map(durable.order.map((id, index) => [id, index]))
+    return [...memberships.entries()]
+      .filter(([, workspaces]) => workspaces.size > 1)
+      .map(([id, workspaces]) => ({
+        id,
+        workspaces: [...workspaces].sort(
+          (a, b) => (orderIndex.get(a) ?? Number.MAX_SAFE_INTEGER) - (orderIndex.get(b) ?? Number.MAX_SAFE_INTEGER),
+        ),
+      }))
+  }
+
+  /**
+   * Self-heal duplicate ownership: prefer the workspace whose path matches the
+   * session header cwd, otherwise the first workspace in registry order; detach
+   * the session from every other workspace. detachSession works on the durable
+   * record and is idempotent.
+   */
+  async function repairDuplicateMemberships(sessionById) {
+    const duplicates = await duplicateWorkspaceMemberships()
+    if (duplicates.length === 0) return { repaired: 0, errors: [], remaining: [] }
+    const durable = await readDurableWorkspaceRegistry()
+    const errors = []
+    let repaired = 0
+    for (const duplicate of duplicates) {
+      const headerCwd = sessionById?.get(duplicate.id)?.header?.cwd
+        ? normalKey(sessionById.get(duplicate.id).header.cwd)
+        : ''
+      const matching = headerCwd
+        ? duplicate.workspaces.find(
+            (workspaceId) => normalKey(durable?.records?.[workspaceId]?.path ?? '') === headerCwd,
+          )
+        : undefined
+      const owner = matching ?? duplicate.workspaces[0]
+      for (const workspaceId of duplicate.workspaces) {
+        if (workspaceId === owner) continue
+        try {
+          const entity = ctx.workspaceRegistry.get(workspaceId)
+          if (!entity) throw new Error(`找不到工作区 ${workspaceId}`)
+          await entity.detachSession(duplicate.id)
+          repaired += 1
+        } catch (error) {
+          errors.push(
+            `去除重复归属失败：${duplicate.id} ← ${workspaceId}（${error instanceof Error ? error.message : String(error)}）`,
+          )
+        }
+      }
+    }
+    const remaining = await duplicateWorkspaceMemberships()
+    return { repaired, errors, remaining }
+  }
+
+  /**
    * 宿主启动后把 journal 里记录的会话重新挂到新路径的工作区。
    * 运行中改日志头不会刷新宿主的工作区索引，attachSession 会被拒绝；重启后索引重建，
    * 这里调用就能成功，会话也会重新出现在侧栏对应工作区里。
@@ -4849,8 +4997,12 @@ async function loadSessionDocument(view, meta) {
           // does not conflict with an active workspace membership.
           for (const other of ctx.workspaceRegistry.list()) {
             if (String(other.id) === String(workspace.id)) continue
-            if (!(other.sessionIds ?? []).some((existing) => String(existing) === id)) continue
             try {
+              // Do not trust `other.sessionIds`: DSH exposes it as a cwd-filtered
+              // view, so after the move the old workspace no longer lists this id
+              // even though its durable record still contains it. detachSession
+              // removes from the durable record and is an idempotent no-op when
+              // the id is absent.
               await other.detachSession(id)
               detached += 1
             } catch (error) {
@@ -4891,6 +5043,31 @@ async function loadSessionDocument(view, meta) {
         remaining.push({ ...entry, attempts: (entry.attempts ?? 0) + 1 })
       }
     }
+    // Audit the durable registry before dropping the journal. A filtered view
+    // cannot prove there is no duplicate; any remaining duplicate blocks the
+    // cleanup so it is visible and retried instead of silently corrupting the
+    // next DSH startup.
+    let repairedDuplicates = 0
+    try {
+      const duplicateResult = await repairDuplicateMemberships(byId)
+      repairedDuplicates = duplicateResult.repaired
+      detached += repairedDuplicates
+      if (duplicateResult.errors.length > 0) errors.push(...duplicateResult.errors)
+      if (duplicateResult.remaining.length > 0) {
+        errors.push(
+          `登记表仍有重复归属：${duplicateResult.remaining
+            .slice(0, 5)
+            .map((item) => `${item.id}（${item.workspaces.join('、')}）`)
+            .join('；')}`,
+        )
+        // Retry every moved entry on the next startup rather than clearing the
+        // journal while the registry invariant is still violated.
+        remaining.splice(0, remaining.length, ...entries.map((entry) => ({ ...entry, attempts: (entry.attempts ?? 0) + 1 })))
+      }
+    } catch (error) {
+      errors.push(`登记表重复归属审计失败：${error instanceof Error ? error.message : String(error)}`)
+      remaining.splice(0, remaining.length, ...entries.map((entry) => ({ ...entry, attempts: (entry.attempts ?? 0) + 1 })))
+    }
     try {
       await fsp.mkdir(dirname(file), { recursive: true })
       if (remaining.length === 0) {
@@ -4909,7 +5086,7 @@ async function loadSessionDocument(view, meta) {
         + (errors.length > 0 ? `；仍有 ${errors.length} 个错误` : ''),
       )
     }
-    return { attached, detached, deleted, errors: errors.slice(0, 5), remaining: remaining.length }
+    return { attached, detached, deleted, duplicatesRepaired: repairedDuplicates, errors: errors.slice(0, 5), remaining: remaining.length }
   }
 
   /**
@@ -4918,11 +5095,28 @@ async function loadSessionDocument(view, meta) {
    */
   async function reconcileAllWorkspaces() {
     const snapshots = await ctx.sessionPersistence.list()
+    const byId = new Map(snapshots.map((snapshot) => [String(snapshot.header.id), snapshot]))
+    let duplicatesRepaired = 0
+    const errors = []
+    try {
+      const duplicateResult = await repairDuplicateMemberships(byId)
+      duplicatesRepaired = duplicateResult.repaired
+      if (duplicateResult.errors.length > 0) errors.push(...duplicateResult.errors)
+      if (duplicateResult.remaining.length > 0) {
+        errors.push(
+          `登记表仍有重复归属：${duplicateResult.remaining
+            .slice(0, 5)
+            .map((item) => `${item.id}（${item.workspaces.join('、')}）`)
+            .join('；')}`,
+        )
+      }
+    } catch (error) {
+      errors.push(`登记表重复归属审计失败：${error instanceof Error ? error.message : String(error)}`)
+    }
     const workspaces = ctx.workspaceRegistry.list()
     const byPath = new Map(workspaces.map((workspace) => [normalKey(workspace.path), workspace]))
     let attached = 0
     let matched = 0
-    const errors = []
     const touched = new Set()
     for (const snapshot of snapshots) {
       const id = String(snapshot.header.id)
@@ -4940,7 +5134,7 @@ async function loadSessionDocument(view, meta) {
         if (errors.length < 3) errors.push(`${id}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
-    return { attached, matched, sessions: snapshots.length, workspaces: [...touched], errors }
+    return { attached, matched, sessions: snapshots.length, workspaces: [...touched], duplicatesRepaired, errors }
   }
   /** 复制目录树（用于「换个路径」时把项目文件一起带过去）。 */
   async function copyTree(from, to) {
@@ -5299,7 +5493,13 @@ async function loadSessionDocument(view, meta) {
       try {
         const moved = await reconcileMovedSessions()
         const all = await reconcileAllWorkspaces()
-        await writeLog(`attempt ${attempt}: journal-attached=${moved?.attached ?? 0} workspace-attached=${all.attached} matched=${all.matched} sessions=${all.sessions} errors=${(all.errors || []).join(' | ') || 'none'}`)
+        const errors = [...(moved?.errors ?? []), ...(all.errors ?? [])].filter(Boolean)
+        await writeLog(
+          `attempt ${attempt}: journal-attached=${moved?.attached ?? 0} journal-detached=${moved?.detached ?? 0}`
+          + ` duplicates-repaired=${(moved?.duplicatesRepaired ?? 0) + (all.duplicatesRepaired ?? 0)}`
+          + ` workspace-attached=${all.attached} matched=${all.matched} sessions=${all.sessions}`
+          + ` errors=${errors.join(' | ') || 'none'}`,
+        )
         return all.attached
       } catch (error) {
         await writeLog(`attempt ${attempt} failed: ${error instanceof Error ? error.message : String(error)}`)

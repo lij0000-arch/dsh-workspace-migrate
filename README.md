@@ -102,12 +102,16 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 - 改动前自动备份到 `~/.dsh/trash/session-path-<时间>/`，可逐字节回滚
 - **改完需要完全退出 DSH 再打开**，侧栏与投影才会刷新
 
-如果重启后侧栏仍看不到会话，说明工作区登记表还是旧的：页面会给出离线修复脚本路径
-（`~/.dsh/storages/dsh-migrate-fix-workspace.bat`），完全退出 DSH 后双击运行一次，再打开即可。
+如果重启后侧栏仍看不到会话，或启动时报「同一会话归属两个工作区」/只剩欢迎页，说明工作区登记表需要修复。完全退出 DSH 后按情况运行（都在 `~/.dsh/storages/`，插件启动后会自动放好）：
+
+- 只缺补登记：双击 `dsh-migrate-fix-workspace.bat`（或运行 `dsh-migrate-fix-workspace.mjs`）
+- 重复归属 / 登记表损坏：运行 `node ~/.dsh/storages/dsh-migrate-fix-workspace-registry.mjs`，可先加 `--dry` 预览；脚本会先备份到 `~/.dsh/trash/`
 
 > 如果你在 **0.10.2 或更早版本**、用 `/` 开头的路径（Linux/macOS）改过工作目录：那几版写出的目录名会多一个前导 `-`，DSH 重启会把日志判成 `corrupt session log`。升级后完全退出 DSH，运行 `node ~/.dsh/storages/dsh-migrate-fix-session-dirnames.mjs`（插件启动后会自动放好；也可以直接跑包里的 `tools/fix-session-dirnames.mjs`）即可把已有目录移正，脚本会把改动清单写到 `~/.dsh/trash/`。
 
 > 如果你在 **0.10.4 或更早版本**改路径后遇到「所有工作区消失 / 新建工作区不可用」：先完全退出 DSH，再运行 `node ~/.dsh/storages/dsh-migrate-fix-workspace-registry.mjs`（或包里的 `tools/fix-workspace-registry.mjs`）修复工作区登记表；脚本会先备份到 `~/.dsh/trash/`，支持 `--dry` 预览。
+
+> 如果你在 **0.10.7 或更早版本**把单条会话改到另一个已登记的工作区后重启，DSH 启动报「同一会话归属两个工作区」或只剩欢迎页：这是重启协调在摘除旧归属时误用了按 cwd 过滤后的 `sessionIds`。升级到 0.10.8 后重启协调会无条件从其它工作区摘除，并在清 journal 前按 durable 登记表审计；已损坏的登记表仍可用上面的 `fix-workspace-registry.mjs` 修复。
 
 ## 兼容模式
 
@@ -161,6 +165,7 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 | [@xinink](https://github.com/xinink) | 报告旧版迁移包中的 `system-prompt-placeholder` 会被原样复制进新会话，DSH 0.3 判为不可读（[#10](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/10)），0.10.7 在所有导入读取路径统一归一化为合法 `system-prompt` source |
 | [@xinink](https://github.com/xinink) | 报告超过 65,535 个条目时迁移包无法导入、导出失败（[#12](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/12)），0.10.7 增加 ZIP64 读写并改为流式解包 |
 | [@QwQZZZZZ](https://github.com/QwQZZZZZ) | 提出模型路由适配并贡献 PR [#8](https://github.com/lij0000-arch/dsh-workspace-migrate/pull/8)（[#11](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/11)），0.10.7 导入的会话默认落到本机默认模型，并附带修复工具 |
+| [@xinink](https://github.com/xinink) | 报告导入同 ID 且两边分叉的 seeded 会话时，`image/offload` 的 `targets[].seq` 未随 fork 插入事件而偏移（[#13](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/13)），0.10.8 增加事件级 seq 引用更新并补回归测试 |
 | 一位用户 | 报告导出含有超大文件的项目时失败（ZIP 4 GiB 上限），0.10.2 增加超限文件清单、包外存放与导入自动还原 |
 
 > 报告缺陷或提出建议被采纳后，会记在这里，同时写进对应版本的 Release 说明。
@@ -179,7 +184,7 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 - `client.js`：Client 半边。注册 `settings.section` 的 `migration` 页签，纯 React 无构建
 - `tools/fix-workspace-sessions.mjs`：离线修复脚本（DSH 关闭后运行），把「日志头已指向工作区路径、但登记表里没挂上」的会话补登记；顺带修复首帧多行等旧日志格式问题
 - `tools/fix-session-dirnames.mjs`：离线修复脚本（DSH 关闭后运行），按 `header.cwd` 重新计算会话目录名，修正 0.10.2 及更早版本在 `/` 路径上写出的多余前导 `-`
-- `tools/fix-workspace-registry.mjs`：离线修复脚本（DSH 关闭后运行），修正工作区登记表的重复归属、归档冲突、缺前缀与顺序/表不一致，先备份再原子写回
+- `tools/fix-workspace-registry.mjs`：离线修复脚本（DSH 关闭后运行），修正工作区登记表的重复归属、归档冲突、缺前缀与顺序/表不一致，先备份再原子写回；支持 `--dry` 预览和 `--help` 说明
 - `tools/fix-session-model-route.mjs`：离线修复脚本（DSH 关闭后运行），给旧版本导入的会话追加本机默认模型的 `model/selection`，支持 `--dry-run`、备份、校验和 `--profile`
 - `test/`：随仓库的测试脚本，供用户和开发者运行；设置 `DSH_REPO=<DeepSeek Harness 仓库>` 时部分测试会额外用真实会话后端验证读取。测试不随 npm 包发布。只提交测试脚本本身：`coverage/`、`*.log`、`node_modules/`、`__pycache__/` 等测试产物和缓存不入库；含真实凭据或用户数据的 fixtures 必须先脱敏或替换为假数据
 
