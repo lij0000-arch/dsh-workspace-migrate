@@ -4709,9 +4709,16 @@ async function loadSessionDocument(view, meta) {
         const rejection = connection.requestRejection({ headers: req.headers })
         return rejection ? { status: rejection } : {}
       }
-      const admission = connection.admit({ headers: req.headers })
-      if (admission && admission.rejection) return { status: admission.rejection }
-      return {}
+      if (typeof connection.admit === 'function') {
+        // 0.3 moved admission into the WebServer carrier: our route is registered
+        // with the default `auth: required`, so the handler is only reached after
+        // Host/Origin and credential verification, with a live Peer. Re-checking
+        // with a partial ConnectionTrustRequest here rejects valid browser
+        // requests (0.3 needs url/socket facts we do not build), which made every
+        // plugin route answer 401 on 0.3.0-rc.1.
+        return {}
+      }
+      return { status: 503, reason: 'unavailable' }
     } catch {
       return { status: 401 }
     }
