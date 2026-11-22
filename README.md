@@ -128,6 +128,7 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 | [@xinink](https://github.com/xinink) | 报告 Web 引导阶段插件加载失败（[#2](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/2)），定位到 `inject` 未声明的 `uiWorkspace` 读取，已在 0.8.3 修复 |
 | [@ChexLant](https://github.com/ChexLant) | 报告展开 fork 会话后导入不可读（[#3](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/3)），定位到 unseeded 会话残留 `inherited` end-seed 标记，已在 0.10.0 修复 |
 | [@xinink](https://github.com/xinink) | 报告「切换工作区位置」后会话目录名多一个前导 `-`，DSH 重启判成 `corrupt session log`（[#4](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/4)），0.10.3 按 DSH `projectKey()` 重写编码并附带离线修复工具 |
+| [@ChexLant](https://github.com/ChexLant) | 报告长会话裁剪后导入报 `developer/message headerSeq must reference an earlier request/header`（[#5](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/5)），0.10.4 在写盘前清理悬空 `headerSeq`，消息本身保留 |
 | 一位用户 | 报告导出含有超大文件的项目时失败（ZIP 4 GiB 上限），0.10.2 增加超限文件清单、包外存放与导入自动还原 |
 
 > 报告缺陷或提出建议被采纳后，会记在这里，同时写进对应版本的 Release 说明。

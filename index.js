@@ -3540,6 +3540,32 @@ async function loadSessionDocument(view, meta) {
               report.headInserted = (report.headInserted ?? 0) + 1
             }
         }
+        // v4 校验：带 data.headerSeq 的 developer/message 必须指向一条**更早的**
+        // request/header。裁剪与兼容模式会丢掉整条 request 链，renumberEvents 又会
+        // 把悬空的 headerSeq 就近映射到别的类型的 seq 上，读取器直接报
+        // "developer/message headerSeq must reference an earlier request/header"，
+        // 整条会话被判损坏。这里统一清掉指不到 request/header 的 headerSeq，
+        // 消息本身保留（开发者提醒属于上下文，不丢）。
+        {
+          const headerSeqs = new Set()
+          for (const event of events) {
+            if (event && String(event.type) === 'request/header') headerSeqs.add(Number(event.seq))
+          }
+          let cleared = 0
+          events = events.map((event) => {
+            if (!event || String(event.type) !== 'developer/message') return event
+            const data = event.data
+            if (!data || typeof data !== 'object') return event
+            if (!Object.prototype.hasOwnProperty.call(data, 'headerSeq')) return event
+            const ref = Number(data.headerSeq)
+            if (Number.isFinite(ref) && headerSeqs.has(ref) && ref < Number(event.seq)) return event
+            const rest = { ...data }
+            delete rest.headerSeq
+            cleared += 1
+            return { ...event, data: rest }
+          })
+          if (cleared > 0) report.developerHeaderSeqCleared = (report.developerHeaderSeqCleared ?? 0) + cleared
+        }
         // Inherited events may still name the parent Session; make them name this one.
         events = rewriteForeignSessionIds(events, id)
         // Setting a key to `undefined` leaves an own property that JSON drops, and
