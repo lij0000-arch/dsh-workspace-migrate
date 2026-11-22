@@ -3854,26 +3854,32 @@ async function loadSessionDocument(view, meta) {
     return join(dshHome(), 'storages', 'session_projcache', 'sessions')
   }
 
-  /** 把会话的工作目录编码成 DSH 的目录名：冒号丢弃、分隔符换 -、空格与汉字转 ~XXXX。 */
+  /**
+   * 把会话的工作目录编码成 DSH 的会话目录名。必须与 dsh-session-persistence-jsonl 的
+   * projectKey() 逐字节一致：分隔符（/ \ :）合并成一个 -，去掉前导 -，不安全字符按
+   * UTF-16 码元转 ~XXXX，最后截断到 251 字符。编码不一致时 DSH 启动会把日志判成
+   * corrupt session log（实际路径与 header.cwd 推出的路径对不上），workspaceRegistry
+   * 起不来，整个工作区与目录选择器都不可用。
+   */
   function encodeSessionDirName(cwd) {
-    let out = ''
-    for (const ch of String(cwd)) {
-      if (ch === ':') continue
-      if (ch === '\\' || ch === '/') {
-        out += '-'
-        continue
+    const raw = String(cwd)
+    let readable = ''
+    let separatorRun = false
+    for (let index = 0; index < raw.length; index += 1) {
+      const code = raw.charCodeAt(index)
+      const ch = String.fromCharCode(code)
+      if (ch === '/' || ch === '\\' || ch === ':') {
+        if (!separatorRun) readable += '-'
+        separatorRun = true
+      } else if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+        readable += ch
+        separatorRun = false
+      } else {
+        readable += '~' + code.toString(16).toUpperCase().padStart(4, '0')
+        separatorRun = false
       }
-      if (/[A-Za-z0-9._-]/.test(ch)) {
-        out += ch
-        continue
-      }
-      if (ch === ' ') {
-        out += '~0020'
-        continue
-      }
-      out += '~' + ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')
     }
-    return `--${out}--`
+    return `--${(readable.replace(/^-+/, '') || 'root').slice(0, 251)}--`
   }
 
   /** zstd 帧长度：会话日志是多个帧拼接，改首行需要能定位每一帧。 */
@@ -4117,7 +4123,9 @@ async function loadSessionDocument(view, meta) {
     await fsp.writeFile(tempFile, Buffer.concat([firstFrame, restFrames]))
     await fsp.rename(tempFile, logFile)
 
-    // 3) 移动日志目录到新的 encoded cwd 下
+    // 3) 移动日志目录到新的 encoded cwd 下。编码必须与 DSH 的 projectKey() 完全一致：
+    //    复用「已有目录名」会把历史遗留的错误命名（比如旧版多一个前导 -）继续传下去，
+    //    所以这里始终按 DSH 规则重新编码。
     const destDirName = encodeSessionDirName(newCwd)
     const destParent = join(sessionsStoreRoot(), destDirName)
     await fsp.mkdir(destParent, { recursive: true })
@@ -4323,9 +4331,12 @@ async function loadSessionDocument(view, meta) {
     const dir = join(dshHome(), 'storages')
     const script = join(dir, 'dsh-migrate-fix-workspace.mjs')
     const bat = join(dir, 'dsh-migrate-fix-workspace.bat')
+    const dirnameScript = join(dir, 'dsh-migrate-fix-session-dirnames.mjs')
+    const dirnameSh = join(dir, 'dsh-migrate-fix-session-dirnames.sh')
     try {
       await fsp.mkdir(dir, { recursive: true })
-      const source = join(dirname(fileURLToPath(import.meta.url)), 'tools', 'fix-workspace-sessions.mjs')
+      const toolsDir = join(dirname(fileURLToPath(import.meta.url)), 'tools')
+      const source = join(toolsDir, 'fix-workspace-sessions.mjs')
       if (force || !(await pathExists(script))) {
         await fsp.copyFile(source, script)
       }
@@ -4343,7 +4354,16 @@ async function loadSessionDocument(view, meta) {
         ]
         await fsp.writeFile(bat, lines.join('\r\n'))
       }
-      return { script, bat }
+      // 0.10.2 及更早版本在 / 开头的路径上写坏过会话目录名：把修复脚本也放一份，
+      // macOS/Linux 用户直接用 node 跑它即可（Windows 之外不需要 bat）。
+      const dirnameSource = join(toolsDir, 'fix-session-dirnames.mjs')
+      if (force || !(await pathExists(dirnameScript))) {
+        await fsp.copyFile(dirnameSource, dirnameScript)
+      }
+      if (force || !(await pathExists(dirnameSh))) {
+        await fsp.writeFile(dirnameSh, `#!/bin/sh\n"${process.execPath}" "${dirnameScript}" "$@"\n`)
+      }
+      return { script, bat, dirnameScript, dirnameSh }
     } catch (error) {
       return { error: error instanceof Error ? error.message : String(error) }
     }
