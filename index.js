@@ -2469,7 +2469,16 @@ async function loadSessionDocument(view, meta) {
   /** Log bookkeeping that each machine writes for itself, never shared content. */
   function isBookkeepingEvent(event) {
     if (!event || typeof event.type !== 'string') return false
-    return event.type.startsWith('session-log-') || event.type === 'session/end-seed'
+    // `model/selection` is a per-machine route choice (the plugin writes one on
+    // import, and the repair tool appends one to old sessions). It is neither
+    // conversation content nor something that should make two copies diverge:
+    // counting it would turn the undo button grey after a repair, and comparing
+    // it would fork a Session whose content is identical on both machines.
+    return (
+      event.type.startsWith('session-log-')
+      || event.type === 'session/end-seed'
+      || event.type === 'model/selection'
+    )
   }
 
   /**
@@ -3258,6 +3267,16 @@ async function loadSessionDocument(view, meta) {
                     }
                   }
                 }
+                // The bundle may end with an old machine's `model/selection`, which
+                // would switch the session back to a provider this machine cannot
+                // authenticate. The same tail repair as the create path applies:
+                // land the final choice on this machine's default route.
+                const rerouted = withTargetRoute([...localEvents, ...tail], targetModelRoute())
+                if (rerouted.changed) {
+                  tail.push(rerouted.events[rerouted.events.length - 1])
+                  report.sessionsRerouted = (report.sessionsRerouted ?? 0) + 1
+                  report.modelRoute = rerouted.selection
+                }
                 await handle.append(tail)
                 await handle.flush()
               } finally {
@@ -3381,10 +3400,19 @@ async function loadSessionDocument(view, meta) {
                 `Host 未保留分叉头（parentSession=${kept.parentSession ?? '缺失'}, isSeeded=${kept.isSeeded ?? '缺失'}）`,
               )
             }
+            const branch = [...localEvents.slice(0, prefix), marker]
+            if (titleEvent) branch.push(titleEvent)
+            branch.push(...tail)
+            // A fork continues the bundle after the shared prefix, so its tail has
+            // the same old-route problem as an append. Fix the final choice before
+            // the branch is written.
+            const reroutedRoute = withTargetRoute(branch, targetModelRoute())
+            if (reroutedRoute.changed) {
+              branch.push(reroutedRoute.events[reroutedRoute.events.length - 1])
+              report.sessionsRerouted = (report.sessionsRerouted ?? 0) + 1
+              report.modelRoute = reroutedRoute.selection
+            }
             try {
-              const branch = [...localEvents.slice(0, prefix), marker]
-              if (titleEvent) branch.push(titleEvent)
-              branch.push(...tail)
               await handle.append(branch)
               await handle.flush()
             } finally {
@@ -3408,8 +3436,8 @@ async function loadSessionDocument(view, meta) {
               throw new Error(`写入后自检未通过，已删除该分叉：${error instanceof Error ? error.message : String(error)}`)
             }
             report.sessionsForked.push({ id: forkId, from: sourceId, prefix, tail: tail.length })
-            sessionCounts[forkId] = prefix + (titleEvent ? 1 : 0) + tail.length + 1
-            contentCounts[forkId] = contentEventCount([...localEvents.slice(0, prefix), marker, ...(titleEvent ? [titleEvent] : []), ...tail])
+            sessionCounts[forkId] = branch.length
+            contentCounts[forkId] = contentEventCount(branch)
             newSessionIds.push(forkId)
             const match = created.find((entry) => normalKey(header.cwd ?? '') === normalKey(entry.target))
             if (match) {
@@ -3450,6 +3478,12 @@ async function loadSessionDocument(view, meta) {
               const strippedCopy = stripInheritedSeedMarkers(copyEvents)
               copyEvents = strippedCopy.events
               if (strippedCopy.stripped > 0) report.inheritedMarkersStripped = (report.inheritedMarkersStripped ?? 0) + strippedCopy.stripped
+              const reroutedCopy = withTargetRoute(copyEvents, targetModelRoute())
+              if (reroutedCopy.changed) {
+                copyEvents = reroutedCopy.events
+                report.sessionsRerouted = (report.sessionsRerouted ?? 0) + 1
+                report.modelRoute = reroutedCopy.selection
+              }
               const copyHandle = await ctx.sessionPersistence.create(copyHeader)
               try {
                 if (copyEvents.length > 0) await copyHandle.append(copyEvents)
@@ -3726,9 +3760,6 @@ async function loadSessionDocument(view, meta) {
             report.inheritedMarkersStripped = (report.inheritedMarkersStripped ?? 0) + strippedFinal.stripped
           }
         }
-        // 计数用切换前的事件：model/selection 不算「又聊过」，否则增量导入会把
-        // 这条例外事件误判成新内容。
-        const countedEvents = events
         // 让导入后的会话直接落在本机默认模型上（旧机的 provider 在新机常常没有
         // 凭据）。模型选择写进会话日志，投影与模型选择器都会跟着走。
         {
@@ -3749,8 +3780,8 @@ async function loadSessionDocument(view, meta) {
         existing.add(id)
         createdSessions.add(id)
         newSessionIds.push(id)
-        sessionCounts[id] = countedEvents.length
-        contentCounts[id] = contentEventCount(countedEvents)
+        sessionCounts[id] = events.length
+        contentCounts[id] = contentEventCount(events)
         report.sessionsImported += 1
         report.importedSessions.push(id)
 

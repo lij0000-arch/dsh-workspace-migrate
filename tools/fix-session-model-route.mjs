@@ -18,12 +18,17 @@
  *   node tools/fix-session-model-route.mjs --session <session-id> --provider deepseek-account --model deepseek-flash
  *   node tools/fix-session-model-route.mjs --all --provider deepseek-account --model deepseek-flash [--effort high]
  *   node tools/fix-session-model-route.mjs --all --dry-run           # show what would change
+ *   node tools/fix-session-model-route.mjs --all --profile desktop   # read this profile's default
  *
  * Options:
  *   --session <id>   one session id (the `session-…` directory name or its uuid)
  *   --all            every session log under <dsh-home>/sessions
  *   --provider, --model  route to write; when omitted they are read from
- *                        <dsh-home>/profiles/web/cordis.patch.yml (agent-default-model)
+ *                        <dsh-home>/profiles/<name>/cordis.patch.yml
+ *                        (agent-default-model). Without --profile every profile
+ *                        is scanned; if their defaults disagree, pass --profile.
+ *   --profile <name> profile whose cordis.patch.yml supplies the default route
+ *                    (desktop / web / whichever profile DSH uses)
  *   --effort <id>    optional reasoning effort (off/low/high/max)
  *   --dsh-home <p>   harness home (default: $DSH_HOME or ~/.dsh)
  *   --dry-run        report only, write nothing
@@ -39,7 +44,11 @@ import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 const HELP = `Point imported sessions at this machine's model route.
 
   node tools/fix-session-model-route.mjs --session <id> --provider <p> --model <m> [--effort <e>]
-  node tools/fix-session-model-route.mjs --all [--provider <p> --model <m>] [--dry-run]
+  node tools/fix-session-model-route.mjs --all [--profile <name>] [--provider <p> --model <m>] [--dry-run]
+
+Without --provider/--model the agent-default-model route is read from the
+profile's cordis.patch.yml. --profile picks desktop, web, or another profile;
+without it every profile is scanned and an ambiguous result is reported.
 
 Run it with DSH fully closed (or at least with the target session idle): the
 session log admits one writer at a time. Restart DSH afterwards so the model
@@ -47,7 +56,7 @@ picker and the cached projection reload from the log.
 `
 
 function parseArgs(argv) {
-  const options = { session: null, all: false, provider: '', model: '', effort: '', dshHome: '', dryRun: false, help: false }
+  const options = { session: null, all: false, provider: '', model: '', effort: '', profile: '', dshHome: '', dryRun: false, help: false }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     const next = () => {
@@ -61,6 +70,7 @@ function parseArgs(argv) {
       case '--provider': options.provider = next(); break
       case '--model': options.model = next(); break
       case '--effort': options.effort = next(); break
+      case '--profile': options.profile = next(); break
       case '--dsh-home': options.dshHome = next(); break
       case '--dry-run': options.dryRun = true; break
       case '-h':
@@ -75,40 +85,114 @@ function dshHomeOf(options) {
   return options.dshHome || process.env.DSH_HOME || join(homedir(), '.dsh')
 }
 
-/** Read the agent-default-model route out of the profile patch, without a YAML parser. */
-async function routeFromProfile(dshHome) {
-  const candidates = [
-    join(dshHome, 'profiles', 'web', 'cordis.patch.yml'),
-    join(dshHome, 'cordis.patch.yml'),
-  ]
-  for (const file of candidates) {
-    let text
-    try {
-      text = await fsp.readFile(file, 'utf8')
-    } catch {
+/** Read the last configured agent-default-model entry without a YAML parser. */
+function parseAgentDefaultModel(text, source) {
+  const entries = []
+  let current = null
+  for (const line of text.split(/\r?\n/)) {
+    const entry = /^\s*-\s+id:\s*['"]?([^'"\s#]+)['"]?\s*$/.exec(line)
+    if (entry) {
+      if (current && current.provider && current.model) entries.push(current)
+      current = entry[1] === 'agent-default-model' ? { provider: '', model: '', effort: '' } : null
       continue
     }
-    const lines = text.split(/\r?\n/)
-    let inside = false
-    let provider = ''
-    let model = ''
-    let effort = ''
-    for (const line of lines) {
-      const entry = /^\s*-\s+id:\s*(\S+)\s*$/.exec(line)
-      if (entry) {
-        inside = entry[1] === 'agent-default-model'
-        continue
-      }
-      if (!inside) continue
-      const field = /^\s+(provider|model|reasoningEffort):\s*(\S+)\s*$/.exec(line)
-      if (!field) continue
-      if (field[1] === 'provider') provider = field[2].replace(/^['"]|['"]$/g, '')
-      if (field[1] === 'model') model = field[2].replace(/^['"]|['"]$/g, '')
-      if (field[1] === 'reasoningEffort') effort = field[2].replace(/^['"]|['"]$/g, '')
-    }
-    if (provider && model) return { provider, model, ...(effort ? { reasoningEffort: effort } : {}), source: file }
+    if (!current) continue
+    const field = /^\s+(provider|model|reasoningEffort):\s*(.+?)\s*$/.exec(line)
+    if (!field) continue
+    let value = field[2]
+    if (!value.startsWith('"') && !value.startsWith("'")) value = value.replace(/\s+#.*$/, '')
+    value = value.replace(/^['"]|['"]$/g, '').trim()
+    if (field[1] === 'provider') current.provider = value
+    if (field[1] === 'model') current.model = value
+    if (field[1] === 'reasoningEffort') current.effort = value
   }
-  return null
+  if (current && current.provider && current.model) entries.push(current)
+  const last = entries.at(-1)
+  if (!last) return null
+  return {
+    provider: last.provider,
+    model: last.model,
+    ...(last.effort ? { reasoningEffort: last.effort } : {}),
+    source,
+  }
+}
+
+async function routeFromFile(file) {
+  let text
+  try {
+    text = await fsp.readFile(file, 'utf8')
+  } catch {
+    return null
+  }
+  return parseAgentDefaultModel(text, file)
+}
+
+async function profileNames(dshHome) {
+  const root = join(dshHome, 'profiles')
+  let entries = []
+  try {
+    entries = await fsp.readdir(root, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  return entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort((a, b) => {
+      // Keep the historical web-first order when it is not ambiguous.
+      if (a === 'web') return -1
+      if (b === 'web') return 1
+      if (a === 'desktop') return -1
+      if (b === 'desktop') return 1
+      return a.localeCompare(b)
+    })
+}
+
+/** Resolve the default route from the selected profile, or from all profiles. */
+async function routeFromProfile(dshHome, profile) {
+  const rootFile = join(dshHome, 'cordis.patch.yml')
+  if (profile) {
+    const profileFile = join(dshHome, 'profiles', profile, 'cordis.patch.yml')
+    const fromProfile = await routeFromFile(profileFile)
+    if (fromProfile) return fromProfile
+    const fromRoot = await routeFromFile(rootFile)
+    if (fromRoot) return fromRoot
+    throw new Error(
+      `profile「${profile}」没有 agent-default-model 默认模型配置（已检查：\n`
+      + `  - ${profileFile}\n  - ${rootFile}）\n`
+      + '请确认 --profile 名称，或用 --provider/--model 显式指定。',
+    )
+  }
+  const files = []
+  for (const name of await profileNames(dshHome)) {
+    files.push({ profile: name, file: join(dshHome, 'profiles', name, 'cordis.patch.yml') })
+  }
+  files.push({ profile: '根目录', file: rootFile })
+  const found = []
+  for (const candidate of files) {
+    const route = await routeFromFile(candidate.file)
+    if (route) found.push({ ...route, profile: candidate.profile })
+  }
+  if (found.length === 0) {
+    throw new Error(
+      '未找到 agent-default-model 默认模型配置（已检查：\n'
+      + files.map((candidate) => `  - ${candidate.file}`).join('\n')
+      + '\n）\n请用 --profile <name> 指定 profile（如 desktop / web），或用 --provider/--model 显式指定。',
+    )
+  }
+  const routes = new Map(
+    found.map((route) => [`${route.provider}/${route.model}/${route.reasoningEffort ?? ''}`, route]),
+  )
+  if (routes.size > 1) {
+    throw new Error(
+      '多个 profile 配置了不同的默认模型，无法自动判断：\n'
+      + found
+        .map((route) => `  - ${route.profile}: ${route.provider}/${route.model}${route.reasoningEffort ? ` (${route.reasoningEffort})` : ''}`)
+        .join('\n')
+      + '\n请用 --profile <name> 指定，或用 --provider/--model 显式指定。',
+    )
+  }
+  return found[0]
 }
 
 /** Length of one concatenated zstd frame, mirroring the plugin's decoder. */
@@ -236,7 +320,7 @@ async function fixOne(file, route, dryRun) {
   if (same) {
     return { changed: false, recorded, reason: 'already on this route' }
   }
-  let lastSeq = 0
+  let lastSeq = -1
   for (const event of events) {
     const seq = Number(event && event.seq)
     if (Number.isFinite(seq) && seq > lastSeq) lastSeq = seq
@@ -256,8 +340,19 @@ async function fixOne(file, route, dryRun) {
   }
   // Verify the result decodes and the new event is last.
   const after = compressed ? decodeLog(await fsp.readFile(file)) : (await fsp.readFile(file)).toString('utf8')
-  const tail = parseEvents(after).at(-1)
-  if (!tail || tail.type !== 'model/selection') throw new Error(`verification failed for ${file}`)
+  const afterEvents = parseEvents(after)
+  const tail = afterEvents.at(-1)
+  const sameSelection = tail
+    && tail.type === 'model/selection'
+    && tail.seq === appended.seq
+    && tail.data
+    && tail.data.provider === selection.provider
+    && tail.data.model === selection.model
+    && (tail.data.reasoningEffort ?? '') === (selection.reasoningEffort ?? '')
+    && Object.keys(tail.data).every((key) => key === 'provider' || key === 'model' || key === 'reasoningEffort')
+  if (!sameSelection || afterEvents.length !== events.length + 1) {
+    throw new Error(`verification failed for ${file}`)
+  }
   return { changed: true, recorded, appended, backup, reason: 'appended model/selection' }
 }
 
@@ -278,8 +373,7 @@ async function main() {
       source: 'command line',
     }
   } else {
-    route = await routeFromProfile(dshHome)
-    if (!route) throw new Error('no --provider/--model given and agent-default-model is not configured')
+    route = await routeFromProfile(dshHome, options.profile)
   }
   const logs = await findSessionLogs(dshHome, options.session)
   if (logs.length === 0) {
