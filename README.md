@@ -67,11 +67,12 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 - 读 `~/.dsh` 里的工作区登记与会话日志，读出项目文件、附件
 - 导入时通过 `sessionPersistence` / `workspaceRegistry` 重建，不直接改数据库文件
 - 路径改写：把旧机器的绝对路径换成新路径，否则续聊时模型会去找不存在的文件
+- 模型路由：导入的会话默认跟随本机默认模型，避免旧机的 provider 在新机上没有凭据（见「导入后的模型路由」）
 
 **不会做的事**
 
 - **不联网**：没有上传、没有遥测、没有远程接口，所有操作都在本机完成
-- **不迁移凭据**：`~/.dsh/.credentials.yaml` 不进包，新机器需要重新登录
+- **不迁移凭据**：`~/.dsh/.credentials.yaml` 不进包，新机器需要重新登录（所以会话的模型路由也要跟着换，见下）
 - **不执行安装**：插件清单只是文字，安装命令由你在对话里确认后执行
 - **不删除会话**：DSH 没有删除 API；撤销只是移到 `~/.dsh/trash/`
 
@@ -121,6 +122,29 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 
 结果卡片会写明本次做了哪些调整（例如「会话过长，已只保留最近 N 个回合」）。如果某条会话确实需要完整历史，可以在旧机器上把它拆成多个会话后再分别打包。
 
+## 导入后的模型路由
+
+迁移包不带凭据，但会话日志里记着**旧机器的模型路由**（例如 `deepseek-official`）。新机器上这条路由可能没有可用的 Key：会话能打开、历史能看，一发消息就报鉴权失败，或者被包成 `DeepSeek Messages transport failed`（长会话尤其容易，因为 401 发生在客户端还在上传请求体的时候）。
+
+所以导入时插件会在会话日志尾部补一条 `model/selection` 事件，把模型选择落到**本机默认模型**上（取宿主 `agentDefaultModel` 的当前值）。新建、追加、分叉（以及分叉失败时的普通副本）导入都会在最后落到本机路由；已经指向本机同一路由的会话不会被改动。补的是日志事件，历史消息本身不改。
+
+- **默认行为**：只要旧路由与本机默认不同就切，**即使旧 provider 在本机也配置了 Key**。这是有意为之：迁移只搬数据不搬凭据，无法可靠判断旧路由在本机是否可用，统一跟随本机默认最可预期。想保留原路由：插件配置里设 `modelRoute: keep`（此时完全不改）。
+- **提示出现时机**：模型选择在导入后立即对模型选择器和下一条请求生效；历史里的「model changed」提示不是导入瞬间写入的，而是**下一次发送消息**时 DSH 比较上一条 `request/header` 后生成。
+- 宿主没有 `agentDefaultModel` 服务，或它没有默认值时，插件不猜模型，保持日志原样。
+- 修已经导入过的会话（老版本插件导入的）：完全退出 DSH 后运行
+
+  ```bash
+  # 先预览，不改文件
+  node <插件目录>/tools/fix-session-model-route.mjs --all --dry-run
+  # 桌面端 profile 的默认模型
+  node <插件目录>/tools/fix-session-model-route.mjs --all --profile desktop --dry-run
+  # 只修一条 / 修全部
+  node <插件目录>/tools/fix-session-model-route.mjs --session <会话 id>
+  node <插件目录>/tools/fix-session-model-route.mjs --all
+  ```
+
+  默认路由从 profile 的 `cordis.patch.yml` 里的 `agent-default-model` 读取：用 `--profile desktop`、`--profile web` 或其他 profile 名指定；不指定时会扫描 `~/.dsh/profiles/*` 和根目录的 `cordis.patch.yml`，多个 profile 的默认路由不一致时会提示明确指定，找不到时也会列出检查过的文件。也可以用 `--provider` / `--model` / `--effort` 直接指定。脚本会先备份会话日志、写后校验，改完重启 DSH 生效（会话日志同一时间只允许一个写入者，运行前请确保目标会话没有在跑）。
+
 ## 致谢
 
 这个插件的不少改进来自使用者的反馈，感谢他们：
@@ -152,8 +176,10 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 - `tools/fix-workspace-sessions.mjs`：离线修复脚本（DSH 关闭后运行），把「日志头已指向工作区路径、但登记表里没挂上」的会话补登记；顺带修复首帧多行等旧日志格式问题
 - `tools/fix-session-dirnames.mjs`：离线修复脚本（DSH 关闭后运行），按 `header.cwd` 重新计算会话目录名，修正 0.10.2 及更早版本在 `/` 路径上写出的多余前导 `-`
 - `tools/fix-workspace-registry.mjs`：离线修复脚本（DSH 关闭后运行），修正工作区登记表的重复归属、归档冲突、缺前缀与顺序/表不一致，先备份再原子写回
+- `tools/fix-session-model-route.mjs`：离线修复脚本（DSH 关闭后运行），给旧版本导入的会话追加本机默认模型的 `model/selection`，支持 `--dry-run`、备份、校验和 `--profile`
+- `test/`：随仓库的模型路由回归测试，用 `node --test test/*.test.mjs` 运行（不随 npm 包发布）；设置 `DSH_REPO=<DeepSeek Harness 仓库>` 时会额外用真实会话后端验证读取
 
-仓库只包含运行需要的文件。开发用的自检脚本（路由、客户端渲染、跨系统端到端、兼容模式等）不随包发布，也不在仓库里，因此这里不列具体命令。
+更完整的开发自检（19 套测试、路由自检、客户端冒烟等）由维护者在发布前运行，不随包发布，也不在仓库里。
 ## License
 
 MIT

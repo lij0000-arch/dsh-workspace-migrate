@@ -505,6 +505,79 @@ export function apply(ctx, config = {}) {
     return count
   }
 
+  // 导入的会话默认跟随本机默认模型。旧机器上的 provider（典型是 deepseek-official）
+  // 在新机器上往往没有凭据：会话能导入、能打开，但一发消息就报鉴权或
+  // "DeepSeek Messages transport failed"。迁移插件只搬数据，不搬凭据，所以这里
+  // 在会话日志尾部补一条 model/selection，把会话的模型选择落到本机默认路由上。
+  // 宿主没有 agentDefaultModel 服务（或它没有默认值）时保持原样：插件不猜模型。
+  const modelRouteMode = config.modelRoute === 'keep' ? 'keep' : 'target-default'
+
+  /** 本机默认模型路由；拿不到时返回 null。 */
+  function targetModelRoute() {
+    if (modelRouteMode === 'keep') return null
+    try {
+      const defaults = ctx.get('agentDefaultModel')
+      if (!defaults || typeof defaults.currentSelection !== 'function') return null
+      const selection = defaults.currentSelection()
+      const provider = selection && typeof selection.provider === 'string' ? selection.provider : ''
+      const model = selection && typeof selection.model === 'string' ? selection.model : ''
+      if (!provider || !model) return null
+      const effort = selection && typeof selection.reasoningEffort === 'string' ? selection.reasoningEffort : ''
+      return { provider, model, ...(effort ? { reasoningEffort: effort } : {}) }
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 会话日志里最后一次生效的模型选择，语义与宿主的 modelSelection 投影一致：
+   * `model/selection` 写入待生效的选择，命中同一路由的 `request/header` 把它清掉。
+   * 这里只比 provider/model（路由），不比 reasoningEffort。
+   */
+  function recordedRoute(events) {
+    let lastUsed = null
+    let pending = null
+    for (const event of events) {
+      const type = event && typeof event.type === 'string' ? event.type : ''
+      if (type === 'model/selection') {
+        const data = event.data
+        if (data && typeof data.provider === 'string' && typeof data.model === 'string') {
+          pending = { provider: data.provider, model: data.model }
+        }
+        continue
+      }
+      if (type !== 'request/header') continue
+      const config = event.data && event.data.header ? event.data.header.config : null
+      if (!config || typeof config.provider !== 'string' || typeof config.model !== 'string') continue
+      lastUsed = { provider: config.provider, model: config.model }
+      if (pending && pending.provider === lastUsed.provider && pending.model === lastUsed.model) pending = null
+    }
+    return pending ?? lastUsed
+  }
+
+  /**
+   * 给导入的事件序列补一条本机默认模型选择。
+   * 已经指向同一路由时不动，避免每次增量导入都制造一条切换记录。
+   * @returns 追加后的事件（或原数组）以及是否发生了切换。
+   */
+  function withTargetRoute(events, route) {
+    if (!Array.isArray(events) || events.length === 0 || route === null) return { events, changed: false }
+    const recorded = recordedRoute(events)
+    if (recorded !== null && recorded.provider === route.provider && recorded.model === route.model) {
+      return { events, changed: false }
+    }
+    let lastSeq = -1
+    for (const event of events) {
+      const seq = Number(event && event.seq)
+      if (Number.isFinite(seq) && seq > lastSeq) lastSeq = seq
+    }
+    return {
+      events: [...events, { type: 'model/selection', seq: lastSeq + 1, time: Date.now(), data: { ...route } }],
+      changed: true,
+      selection: route,
+    }
+  }
+
   async function probeLastImport() {
     const record = await readLastImport()
     if (!record) return null
@@ -2396,7 +2469,16 @@ async function loadSessionDocument(view, meta) {
   /** Log bookkeeping that each machine writes for itself, never shared content. */
   function isBookkeepingEvent(event) {
     if (!event || typeof event.type !== 'string') return false
-    return event.type.startsWith('session-log-') || event.type === 'session/end-seed'
+    // `model/selection` is a per-machine route choice (the plugin writes one on
+    // import, and the repair tool appends one to old sessions). It is neither
+    // conversation content nor something that should make two copies diverge:
+    // counting it would turn the undo button grey after a repair, and comparing
+    // it would fork a Session whose content is identical on both machines.
+    return (
+      event.type.startsWith('session-log-')
+      || event.type === 'session/end-seed'
+      || event.type === 'model/selection'
+    )
   }
 
   /**
@@ -3185,6 +3267,16 @@ async function loadSessionDocument(view, meta) {
                     }
                   }
                 }
+                // The bundle may end with an old machine's `model/selection`, which
+                // would switch the session back to a provider this machine cannot
+                // authenticate. The same tail repair as the create path applies:
+                // land the final choice on this machine's default route.
+                const rerouted = withTargetRoute([...localEvents, ...tail], targetModelRoute())
+                if (rerouted.changed) {
+                  tail.push(rerouted.events[rerouted.events.length - 1])
+                  report.sessionsRerouted = (report.sessionsRerouted ?? 0) + 1
+                  report.modelRoute = rerouted.selection
+                }
                 await handle.append(tail)
                 await handle.flush()
               } finally {
@@ -3308,10 +3400,19 @@ async function loadSessionDocument(view, meta) {
                 `Host 未保留分叉头（parentSession=${kept.parentSession ?? '缺失'}, isSeeded=${kept.isSeeded ?? '缺失'}）`,
               )
             }
+            const branch = [...localEvents.slice(0, prefix), marker]
+            if (titleEvent) branch.push(titleEvent)
+            branch.push(...tail)
+            // A fork continues the bundle after the shared prefix, so its tail has
+            // the same old-route problem as an append. Fix the final choice before
+            // the branch is written.
+            const reroutedRoute = withTargetRoute(branch, targetModelRoute())
+            if (reroutedRoute.changed) {
+              branch.push(reroutedRoute.events[reroutedRoute.events.length - 1])
+              report.sessionsRerouted = (report.sessionsRerouted ?? 0) + 1
+              report.modelRoute = reroutedRoute.selection
+            }
             try {
-              const branch = [...localEvents.slice(0, prefix), marker]
-              if (titleEvent) branch.push(titleEvent)
-              branch.push(...tail)
               await handle.append(branch)
               await handle.flush()
             } finally {
@@ -3335,8 +3436,8 @@ async function loadSessionDocument(view, meta) {
               throw new Error(`写入后自检未通过，已删除该分叉：${error instanceof Error ? error.message : String(error)}`)
             }
             report.sessionsForked.push({ id: forkId, from: sourceId, prefix, tail: tail.length })
-            sessionCounts[forkId] = prefix + (titleEvent ? 1 : 0) + tail.length + 1
-            contentCounts[forkId] = contentEventCount([...localEvents.slice(0, prefix), marker, ...(titleEvent ? [titleEvent] : []), ...tail])
+            sessionCounts[forkId] = branch.length
+            contentCounts[forkId] = contentEventCount(branch)
             newSessionIds.push(forkId)
             const match = created.find((entry) => normalKey(header.cwd ?? '') === normalKey(entry.target))
             if (match) {
@@ -3377,6 +3478,12 @@ async function loadSessionDocument(view, meta) {
               const strippedCopy = stripInheritedSeedMarkers(copyEvents)
               copyEvents = strippedCopy.events
               if (strippedCopy.stripped > 0) report.inheritedMarkersStripped = (report.inheritedMarkersStripped ?? 0) + strippedCopy.stripped
+              const reroutedCopy = withTargetRoute(copyEvents, targetModelRoute())
+              if (reroutedCopy.changed) {
+                copyEvents = reroutedCopy.events
+                report.sessionsRerouted = (report.sessionsRerouted ?? 0) + 1
+                report.modelRoute = reroutedCopy.selection
+              }
               const copyHandle = await ctx.sessionPersistence.create(copyHeader)
               try {
                 if (copyEvents.length > 0) await copyHandle.append(copyEvents)
@@ -3651,6 +3758,16 @@ async function loadSessionDocument(view, meta) {
           events = strippedFinal.events
           if (strippedFinal.stripped > 0) {
             report.inheritedMarkersStripped = (report.inheritedMarkersStripped ?? 0) + strippedFinal.stripped
+          }
+        }
+        // 让导入后的会话直接落在本机默认模型上（旧机的 provider 在新机常常没有
+        // 凭据）。模型选择写进会话日志，投影与模型选择器都会跟着走。
+        {
+          const rerouted = withTargetRoute(events, targetModelRoute())
+          events = rerouted.events
+          if (rerouted.changed) {
+            report.sessionsRerouted = (report.sessionsRerouted ?? 0) + 1
+            report.modelRoute = rerouted.selection
           }
         }
         const handle = await ctx.sessionPersistence.create(header)
