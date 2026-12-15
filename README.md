@@ -157,7 +157,6 @@ DSH 的会话日志同一时间只允许一个写入者。目标会话开着或�
 | [@ChexLant](https://github.com/ChexLant) | 报告长会话裁剪后导入报 `developer/message headerSeq must reference an earlier request/header`（[#5](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/5)），0.10.4 在写盘前清理悬空 `headerSeq`，消息本身保留 |
 | [@Jair0824](https://github.com/Jair0824) | 报告切换工作区位置后所有工作区消失、新建工作区不可用（[#6](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/6)），0.10.5 把工作区登记延后到重启后统一 attach/detach，并附带注册表修复工具 |
 | [@ChexLant](https://github.com/ChexLant) | 报告两台机器来回导入会不断产生打不开的「（分叉）」会话（[#7](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/7)），0.10.5 修正比较口径、稳定占位头并重映射分叉标题引用 |
-| [@QwQZZZZZ](https://github.com/QwQZZZZZ) | 报告并修复导入会话保留旧机器模型路由、新机器无凭据时续聊失败（[#11](https://github.com/lij0000-arch/dsh-workspace-migrate/issues/11)，[PR #8](https://github.com/lij0000-arch/dsh-workspace-migrate/pull/8)），新建/追加/分叉导入默认跟随本机模型，并附带离线修复工具 |
 | 一位用户 | 报告导出含有超大文件的项目时失败（ZIP 4 GiB 上限），0.10.2 增加超限文件清单、包外存放与导入自动还原 |
 
 > 报告缺陷或提出建议被采纳后，会记在这里，同时写进对应版本的 Release 说明。
